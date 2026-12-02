@@ -3,7 +3,8 @@
  *
  * Implements the C ABI documented in ssgs_core.py:
  *   ssgs_lpc_levinson, ssgs_gaussian_logprobs,
- *   ssgs_forward_backward, ssgs_decode
+ *   ssgs_forward_backward, ssgs_fb_statistics,
+ *   ssgs_decode, ssgs_decode_weighted
  *
  * Flat row-major float64 arrays, no allocation inside hot loops.
  * Build: gcc -shared -fPIC -O3 -o libssgs_native.so ssgs_native.c -lm
@@ -173,6 +174,88 @@ void ssgs_forward_backward(const double *emit, const double *init,
     }
     *loglik = logsumexp(alpha + (T - 1) * S, S);
     free(alpha); free(beta); free(tmp); free(row);
+}
+
+/* ---- Weighted (transition + smoothness) Viterbi decode ----
+ * ``trans`` is the full per-transition cost matrix (it already contains the
+ * smoothness term scaled by its weight), so this is a plain Viterbi decode.
+ * Ties resolve to the lowest predecessor index, matching the NumPy core.
+ */
+void ssgs_decode_weighted(const double *trans, const double *init,
+                          int S, int nframes, int *path) {
+    if (S <= 0 || nframes <= 0) return;
+    double *dp = (double *)malloc(nframes * S * sizeof(double));
+    int *back = (int *)malloc(nframes * S * sizeof(int));
+    if (!dp || !back) { free(dp); free(back); return; }
+    for (int s = 0; s < S; s++) dp[s] = init[s];
+    for (int t = 1; t < nframes; t++) {
+        for (int j = 0; j < S; j++) {
+            double best = 1e300; int bi = 0;
+            for (int i = 0; i < S; i++) {
+                double c = dp[(t - 1) * S + i] + trans[i * S + j];
+                if (c < best) { best = c; bi = i; }
+            }
+            dp[t * S + j] = best; back[t * S + j] = bi;
+        }
+    }
+    double best = 1e300; int be = 0;
+    for (int s = 0; s < S; s++)
+        if (dp[(nframes - 1) * S + s] < best) { best = dp[(nframes - 1) * S + s]; be = s; }
+    path[nframes - 1] = be;
+    for (int t = nframes - 1; t > 0; t--) path[t - 1] = back[t * S + path[t]];
+    free(dp); free(back);
+}
+
+/* ---- Forward-backward with accumulated transition statistics ----
+ * Identical posteriors to ssgs_forward_backward, but the per-frame
+ * transition posteriors are summed into an S*S matrix instead of being
+ * written out as a (T-1)*S*S tensor.  Memory is O(T*S) instead of O(T*S*S).
+ */
+void ssgs_fb_statistics(const double *emit, const double *init,
+                        const double *trans, int T, int S,
+                        double *gamma, double *trans_counts, double *loglik) {
+    if (T <= 0 || S <= 0) return;
+    double *alpha = (double *)malloc(T * S * sizeof(double));
+    double *beta = (double *)malloc(T * S * sizeof(double));
+    double *tmp = (double *)malloc(S * sizeof(double));
+    double *row = (double *)malloc(S * sizeof(double));
+    double *xi = (double *)malloc(S * S * sizeof(double));
+    if (!alpha || !beta || !tmp || !row || !xi) {
+        free(alpha); free(beta); free(tmp); free(row); free(xi);
+        return;
+    }
+    for (int s = 0; s < S; s++) alpha[s] = init[s] + emit[s];
+    for (int t = 1; t < T; t++) {
+        for (int j = 0; j < S; j++) {
+            for (int i = 0; i < S; i++) tmp[i] = alpha[(t - 1) * S + i] + trans[i * S + j];
+            alpha[t * S + j] = logsumexp(tmp, S) + emit[t * S + j];
+        }
+    }
+    for (int s = 0; s < S; s++) beta[(T - 1) * S + s] = 0.0;
+    for (int t = T - 2; t >= 0; t--) {
+        for (int i = 0; i < S; i++) {
+            for (int j = 0; j < S; j++)
+                tmp[j] = trans[i * S + j] + emit[(t + 1) * S + j] + beta[(t + 1) * S + j];
+            beta[t * S + i] = logsumexp(tmp, S);
+        }
+    }
+    for (int t = 0; t < T; t++) {
+        for (int s = 0; s < S; s++) row[s] = alpha[t * S + s] + beta[t * S + s];
+        double ls = logsumexp(row, S);
+        for (int s = 0; s < S; s++)
+            gamma[t * S + s] = exp(alpha[t * S + s] + beta[t * S + s] - ls);
+    }
+    for (int k = 0; k < S * S; k++) trans_counts[k] = 0.0;
+    for (int t = 0; t < T - 1; t++) {
+        for (int i = 0; i < S; i++)
+            for (int j = 0; j < S; j++)
+                xi[i * S + j] = alpha[t * S + i] + trans[i * S + j] +
+                                emit[(t + 1) * S + j] + beta[(t + 1) * S + j];
+        double ls2 = logsumexp(xi, S * S);
+        for (int k = 0; k < S * S; k++) trans_counts[k] += exp(xi[k] - ls2);
+    }
+    *loglik = logsumexp(alpha + (T - 1) * S, S);
+    free(alpha); free(beta); free(tmp); free(row); free(xi);
 }
 
 /* ---- Smoothness-first lexicographic Viterbi decode ---- */

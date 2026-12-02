@@ -135,6 +135,7 @@ class _ComputationCaches:
     spectral_prototypes: Optional[List[Tuple[np.ndarray, np.ndarray]]] = None
     training_history: List[Dict[str, float]] = field(default_factory=list)
     state_assignments: Optional[np.ndarray] = None
+    state_dynamics: Optional["_StateDynamics"] = None
 
     def reset(self) -> None:
         self.smoothness = None
@@ -146,6 +147,7 @@ class _ComputationCaches:
         self.psychoacoustic_weight = None
         self.spectral_prototypes = None
         self.state_assignments = None
+        self.state_dynamics = None
 
 
 @dataclass
@@ -157,6 +159,89 @@ class _AdaptiveStatistics:
     initial_counts: np.ndarray
     total_frames: float
     last_adaptation: Optional[str] = None
+
+
+@dataclass
+class _StateDynamics:
+    """Per-state excitation statistics estimated from training artifacts.
+
+    ``residual_rms`` and ``frame_rms`` are in signal units (the corpus level),
+    ``pitch_period`` is in samples at the analysis rate (0 when unvoiced) and
+    ``voiced_fraction`` is the share of analysed frames that were periodic.
+    ``from_artifacts`` is False when only model parameters were available, in
+    which case the excitation falls back to fixed, unvoiced noise.
+    """
+
+    residual_rms: np.ndarray
+    frame_rms: np.ndarray
+    pitch_period: np.ndarray
+    voiced_fraction: np.ndarray
+    corpus_rms: Optional[float]
+    from_artifacts: bool = True
+
+    @property
+    def voiced(self) -> np.ndarray:
+        return self.voiced_fraction >= 0.5
+
+    def as_matrix(self) -> np.ndarray:
+        return np.column_stack(
+            (self.residual_rms, self.frame_rms, self.pitch_period, self.voiced_fraction)
+        ).astype(np.float64)
+
+    @classmethod
+    def from_matrix(cls, matrix, corpus_rms):
+        matrix = np.asarray(matrix, dtype=np.float64)
+        return cls(
+            residual_rms=matrix[:, 0].copy(),
+            frame_rms=matrix[:, 1].copy(),
+            pitch_period=matrix[:, 2].copy(),
+            voiced_fraction=matrix[:, 3].copy(),
+            corpus_rms=None if corpus_rms is None else float(corpus_rms),
+            from_artifacts=True,
+        )
+
+
+@dataclass
+class _EMStatistics:
+    """Sufficient statistics for one EM iteration over all sequences."""
+
+    state_counts: np.ndarray
+    transition_counts: np.ndarray
+    mean_accumulator: np.ndarray
+    second_moment: np.ndarray
+    initial_counts: np.ndarray
+    total_frames: int
+    n_transitions: int
+    log_likelihood: float
+
+
+@dataclass
+class _ExcitationContinuity:
+    """Carries pitch phase across hops so periodic excitation stays coherent."""
+
+    state: Optional[int] = None
+    phase: float = 0.0
+
+
+_DECODE_OBJECTIVES = {
+    "weighted": "weighted",
+    "smoothness_first": "smoothness_first",
+    "lexicographic": "smoothness_first",
+    "legacy": "smoothness_first",
+}
+_GAIN_POLICIES = ("match_training", "legacy", "none")
+_BOUNDARY_MODES = ("block", "interpolate", "crossfade", "interpolate+crossfade")
+_EXCITATION_TYPES = {
+    "karplus-strong": "Karplus-Strong",
+    "wavelet": "Wavelet",
+    "state-conditioned": "State-Conditioned",
+    "state_conditioned": "State-Conditioned",
+    "data-driven": "State-Conditioned",
+}
+# Upper bound on frames inspected per state when estimating pitch/voicing.
+_DYNAMICS_MAX_FRAMES_PER_STATE = 48
+# Fallback excitation RMS when no training artifacts describe a state's level.
+_DEFAULT_EXCITATION_RMS = 0.05
 
 
 class SpectralStateGuidedSynthesis:
@@ -188,6 +273,12 @@ class SpectralStateGuidedSynthesis:
         random_state=None,
         covariance_floor=1e-4,
         transition_pseudocount=1e-6,
+        decode_objective="weighted",
+        gain_policy="match_training",
+        boundary_mode="interpolate",
+        chunk_frames=512,
+        em_chunk_frames=1024,
+        retain_training_frames=True,
     ):
         """
         Initialize SSGS parameters
@@ -203,6 +294,25 @@ class SpectralStateGuidedSynthesis:
             auto_n_states: If True, automatically select optimal n_states using BIC.
                           When enabled, the n_states parameter is ignored and the optimal
                           value is determined during initialize_hmm_parameters().
+            decode_objective: Objective for deterministic decoding. ``"weighted"``
+                     minimizes transition cost plus ``smoothness_weight`` times the
+                     spectral smoothness cost. ``"smoothness_first"`` (alias
+                     ``"legacy"``) reproduces the previous lexicographic behaviour,
+                     which collapses to a constant path whenever the weight is
+                     positive because self-transitions cost zero smoothness.
+            gain_policy: Output level policy for synthesis. ``"match_training"`` scales
+                     output to the training corpus RMS (quiet input stays quiet),
+                     ``"legacy"`` applies the former peak floor, ``"none"`` leaves the
+                     level untouched.
+            boundary_mode: ``"block"`` switches LPC coefficients and excitation per hop,
+                     ``"interpolate"`` blends reflection coefficients across each hop,
+                     ``"crossfade"`` crossfades excitation at hop edges and
+                     ``"interpolate+crossfade"`` does both.
+            chunk_frames: Frames analysed per batch during feature extraction.
+            em_chunk_frames: Frames per chunk when accumulating EM statistics.
+            retain_training_frames: Keep raw analysis frames after extraction. Disable
+                     to bound memory on long recordings (pitch-conditioned excitation
+                     and augmentation then become unavailable).
         """
         def positive_int(name, value):
             if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
@@ -235,11 +345,27 @@ class SpectralStateGuidedSynthesis:
             or not isinstance(random_state, (int, np.integer))
         ):
             raise ValueError("random_state must be an integer or None")
+        if not isinstance(decode_objective, str) or decode_objective.casefold() not in _DECODE_OBJECTIVES:
+            raise ValueError("decode_objective must be 'weighted' or 'smoothness_first'")
+        if not isinstance(gain_policy, str) or gain_policy.casefold() not in _GAIN_POLICIES:
+            raise ValueError(f"gain_policy must be one of {_GAIN_POLICIES}")
+        if not isinstance(boundary_mode, str) or boundary_mode.casefold() not in _BOUNDARY_MODES:
+            raise ValueError(f"boundary_mode must be one of {_BOUNDARY_MODES}")
+        chunk_frames = positive_int("chunk_frames", chunk_frames)
+        em_chunk_frames = positive_int("em_chunk_frames", em_chunk_frames)
+        if not isinstance(retain_training_frames, (bool, np.bool_)):
+            raise ValueError("retain_training_frames must be a boolean")
 
         self.smoothness_weight = float(smoothness_weight)
         self.auto_n_states = bool(auto_n_states)
         self.covariance_floor = float(covariance_floor)
         self.transition_pseudocount = float(transition_pseudocount)
+        self.decode_objective = _DECODE_OBJECTIVES[decode_objective.casefold()]
+        self.gain_policy = gain_policy.casefold()
+        self.boundary_mode = boundary_mode.casefold()
+        self.chunk_frames = int(chunk_frames)
+        self.em_chunk_frames = int(em_chunk_frames)
+        self.retain_training_frames = bool(retain_training_frames)
         self.random_state = int(random_state) if random_state is not None else int(np.random.SeedSequence().entropy)
         self._rng = np.random.default_rng(self.random_state)
         if self.auto_n_states:
@@ -252,6 +378,8 @@ class SpectralStateGuidedSynthesis:
         self._feature_indexes: Dict[Tuple[str, bool], FeatureIndex] = {}
         self._max_preview_snapshots = 6
         self._adaptive_stats: Optional[_AdaptiveStatistics] = None
+        # Dynamics loaded from an artifact that was saved without training frames.
+        self._persisted_dynamics: Optional[_StateDynamics] = None
 
     # ------------------------------------------------------------------
     # Low-level helpers
@@ -587,13 +715,28 @@ class SpectralStateGuidedSynthesis:
     def _compute_frame_metadata(self, sample_rate):
         """Compute frame-level metrics useful for indexing and retrieval."""
         if self.training_frames is None or len(self.training_frames) == 0:
+            # Without retained frames there is nothing to recompute from; keep any
+            # metadata assembled during streaming extraction.
+            if self.frame_metadata:
+                return
             self.frame_metadata = {}
             return
+        self.frame_metadata = self._frame_metadata_from_arrays(
+            self.training_frames,
+            self.lpc_coefficients,
+            self.residual_signals,
+            self.perceptual_features,
+            sample_rate,
+        )
 
-        frames = self.training_frames
-        frame_len = frames.shape[1]
+    @staticmethod
+    def _frame_metadata_from_arrays(frames, lpc_coefficients, residual_signals, perceptual_features, sample_rate):
+        """Derive per-frame metadata from aligned analysis arrays."""
+        frames = np.asarray(frames)
+        n_frames, frame_len = frames.shape
+        frames64 = frames.astype(np.float64, copy=False)
 
-        energy = np.sum(frames * frames, axis=1)
+        energy = np.sum(frames64 * frames64, axis=1)
         rms = np.sqrt(energy / frame_len)
         zero_crossings = np.count_nonzero(
             np.signbit(frames[:, :-1]) != np.signbit(frames[:, 1:]), axis=1
@@ -605,23 +748,23 @@ class SpectralStateGuidedSynthesis:
             "zero_crossings": zero_crossings.astype(np.int32, copy=False),
         }
 
-        if self.lpc_coefficients is not None and len(self.lpc_coefficients) == len(frames):
-            metadata["lpc_norm"] = np.linalg.norm(self.lpc_coefficients, axis=1).astype(  # pylint: disable=no-member
+        if lpc_coefficients is not None and len(lpc_coefficients) == n_frames:
+            metadata["lpc_norm"] = np.linalg.norm(lpc_coefficients, axis=1).astype(  # pylint: disable=no-member
                 np.float32, copy=False
             )
 
         if (
-            self.residual_signals is not None
-            and len(self.residual_signals) == len(frames)
-            and self.residual_signals.shape[1] > 0
+            residual_signals is not None
+            and len(residual_signals) == n_frames
+            and np.asarray(residual_signals).shape[1] > 0
         ):
-            residual_energy = np.sum(self.residual_signals * self.residual_signals, axis=1)
-            residual_rms = np.sqrt(residual_energy / self.residual_signals.shape[1])
+            residual_energy = np.sum(residual_signals * residual_signals, axis=1)
+            residual_rms = np.sqrt(residual_energy / residual_signals.shape[1])
             metadata["residual_rms"] = residual_rms.astype(np.float32, copy=False)  # pylint: disable=no-member
 
         if sample_rate:
             window = np.hanning(frame_len)
-            windowed = frames * window
+            windowed = frames64 * window
             spectrum = np.abs(np.fft.rfft(windowed, axis=1))
             freqs = np.fft.rfftfreq(frame_len, d=1.0 / float(sample_rate))
             power = spectrum + 1e-12
@@ -637,7 +780,98 @@ class SpectralStateGuidedSynthesis:
             dominant_idx = np.argmax(power, axis=1)
             metadata["dominant_frequency"] = freqs[dominant_idx].astype(np.float32, copy=False)  # pylint: disable=no-member
 
-        self.frame_metadata = metadata
+        if perceptual_features is not None and len(perceptual_features) == n_frames and np.asarray(perceptual_features).size:
+            flux = np.asarray(perceptual_features)[:, -1]
+            metadata["spectral_flux"] = flux.astype(np.float32, copy=False)
+
+        return metadata
+
+    @staticmethod
+    def _concat_frame_metadata(parts: Sequence[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray]:
+        """Join per-chunk metadata, keeping only keys present in every chunk."""
+        if not parts:
+            return {}
+        shared = set(parts[0])
+        for part in parts[1:]:
+            shared &= set(part)
+        return {
+            key: np.concatenate([part[key] for part in parts], axis=0)
+            for key in sorted(shared)
+        }
+
+    def _iter_frame_chunks(self, audio_signal, chunk_frames):
+        """Yield frame batches without materializing every frame of a recording."""
+        audio_signal = np.asarray(audio_signal, dtype=np.float32)
+        n_samples = audio_signal.size
+        if n_samples < self.frame_size:
+            target_length = self.frame_size
+        else:
+            trailing = (n_samples - self.frame_size) % self.hop_size
+            target_length = n_samples if trailing == 0 else n_samples + self.hop_size - trailing
+        if target_length != n_samples:
+            audio_signal = np.pad(audio_signal, (0, target_length - n_samples), mode="constant")
+        total_frames = (target_length - self.frame_size) // self.hop_size + 1
+        for start in range(0, total_frames, int(chunk_frames)):
+            end = min(start + int(chunk_frames), total_frames)
+            first = start * self.hop_size
+            last = (end - 1) * self.hop_size + self.frame_size
+            windows = np.lib.stride_tricks.sliding_window_view(audio_signal[first:last], self.frame_size)
+            yield np.ascontiguousarray(windows[:: self.hop_size], dtype=np.float32)
+
+    def _analyze_audio_stream(self, audio_signal, sample_rate):
+        """Analyze a prepared recording in bounded batches.
+
+        Returns ``(frames, lpc, residuals, perceptual, flux, metadata)`` where
+        ``frames`` is ``None`` when raw-frame retention is disabled.
+        """
+        mel_filters = self._mel_filter_bank(sample_rate, self.frame_size)
+        erb_filters = self._erb_filter_bank(sample_rate, self.frame_size)
+        window = np.hanning(self.frame_size).astype(np.float32)
+        flux_state: Dict[str, Optional[np.ndarray]] = {"prev": None}
+
+        frame_parts: List[np.ndarray] = []
+        lpc_parts: List[np.ndarray] = []
+        residual_parts: List[np.ndarray] = []
+        perceptual_parts: List[np.ndarray] = []
+        metadata_parts: List[Dict[str, np.ndarray]] = []
+
+        for chunk in self._iter_frame_chunks(audio_signal, self.chunk_frames):
+            frames, lpc, residuals, perceptual, _ = self._process_frame_batch(
+                chunk, mel_filters, erb_filters, window, flux_state=flux_state
+            )
+            if lpc.size == 0:
+                continue
+            metadata_parts.append(
+                self._frame_metadata_from_arrays(frames, lpc, residuals, perceptual, sample_rate)
+            )
+            if self.retain_training_frames:
+                frame_parts.append(frames)
+            lpc_parts.append(lpc)
+            residual_parts.append(residuals)
+            perceptual_parts.append(perceptual)
+
+        if not lpc_parts:
+            empty_frames = (
+                np.empty((0, self.frame_size), dtype=np.float32)
+                if self.retain_training_frames
+                else None
+            )
+            return (
+                empty_frames,
+                np.empty((0, self.lpc_order), dtype=np.float32),
+                np.empty((0, self.hop_size), dtype=np.float32),
+                np.empty((0, mel_filters.shape[0] + erb_filters.shape[0] + 1), dtype=np.float32),
+                np.empty(0, dtype=np.float32),
+                {},
+            )
+
+        lpc = np.concatenate(lpc_parts, axis=0)
+        residuals = np.concatenate(residual_parts, axis=0)
+        perceptual = np.concatenate(perceptual_parts, axis=0)
+        flux = perceptual[:, -1].astype(np.float32, copy=False)
+        metadata = self._concat_frame_metadata(metadata_parts)
+        frames = np.concatenate(frame_parts, axis=0) if self.retain_training_frames else None
+        return frames, lpc, residuals, perceptual, flux, metadata
 
     def _prepare_feature_matrix(self, feature_space):
         if self.lpc_coefficients is None or len(self.lpc_coefficients) == 0:
@@ -1125,7 +1359,14 @@ class SpectralStateGuidedSynthesis:
         erb_filters,
         window,
         energy_threshold=1e-10,
+        flux_state=None,
     ):
+        """Analyze a batch of frames.
+
+        ``flux_state`` is an optional ``{"prev": magnitude}`` mapping that carries
+        the spectral-flux reference across batches so chunked extraction matches
+        the single-batch result exactly.
+        """
         frames = np.asarray(frames, dtype=np.float32)
         if frames.ndim != 2 or frames.shape[1] != self.frame_size:
             raise ValueError(f"frames must have shape (n, {self.frame_size})")
@@ -1133,11 +1374,13 @@ class SpectralStateGuidedSynthesis:
             raise ValueError("frames contain NaN or infinite samples")
         if not np.isfinite(energy_threshold) or energy_threshold < 0:
             raise ValueError("energy_threshold must be finite and non-negative")
+        if flux_state is None:
+            flux_state = {"prev": None}
         lpc_coeffs_list: List[np.ndarray] = []
         residual_list: List[np.ndarray] = []
         retained_frames: List[np.ndarray] = []
         perceptual_vectors: List[np.ndarray] = []
-        prev_magnitude: Optional[np.ndarray] = None
+        prev_magnitude: Optional[np.ndarray] = flux_state.get("prev")
 
         for frame in frames:
             if np.dot(frame, frame) < energy_threshold:
@@ -1156,6 +1399,7 @@ class SpectralStateGuidedSynthesis:
             retained_frames.append(frame)
             perceptual_vectors.append(perceptual_vec)
 
+        flux_state["prev"] = prev_magnitude
         if not retained_frames:
             empty_frames = np.empty((0, self.frame_size), dtype=np.float32)
             empty_lpc = np.empty((0, self.lpc_order), dtype=np.float32)
@@ -1185,18 +1429,14 @@ class SpectralStateGuidedSynthesis:
         """
         sample_rate = self._coerce_sample_rate(sample_rate)
         audio_signal = self._prepare_audio(audio_signal, sample_rate, sample_rate)
-        frames = self._frame_signal(audio_signal)
-
-        mel_filters = self._mel_filter_bank(sample_rate, self.frame_size)
-        erb_filters = self._erb_filter_bank(sample_rate, self.frame_size)
-        window = np.hanning(self.frame_size).astype(np.float32)
         (
             processed_frames,
             lpc_coeffs,
             residuals,
             perceptual_vectors,
             flux_values,
-        ) = self._process_frame_batch(frames, mel_filters, erb_filters, window)
+            frame_metadata,
+        ) = self._analyze_audio_stream(audio_signal, sample_rate)
 
         self.training_frames = processed_frames
         self.lpc_coefficients = lpc_coeffs
@@ -1210,12 +1450,7 @@ class SpectralStateGuidedSynthesis:
 
         self.spectral_flux = flux_values.astype(np.float32, copy=False)
         self.sequence_starts = np.array([0], dtype=np.int64)
-
-        self._compute_frame_metadata(self.sample_rate)
-        if self.spectral_flux is not None and self.spectral_flux.size:
-            metadata = self.frame_metadata
-            metadata["spectral_flux"] = self.spectral_flux
-            self.frame_metadata = metadata
+        self.frame_metadata = frame_metadata
 
         self._reset_caches()
         self._compute_and_cache_cholesky_factors()
@@ -1226,39 +1461,17 @@ class SpectralStateGuidedSynthesis:
         sample_rate = self._coerce_sample_rate(sample_rate)
         analysis_rate = self.sample_rate or sample_rate
         audio_signal = self._prepare_audio(audio_signal, sample_rate, analysis_rate)
-        frames = self._frame_signal(audio_signal)
-
-        mel_filters = self._mel_filter_bank(analysis_rate, self.frame_size)
-        erb_filters = self._erb_filter_bank(analysis_rate, self.frame_size)
-        window = np.hanning(self.frame_size).astype(np.float32)
-
         (
             processed_frames,
             lpc_coeffs,
             residuals,
             perceptual_vectors,
             flux_values,
-        ) = self._process_frame_batch(frames, mel_filters, erb_filters, window)
+            frame_metadata,
+        ) = self._analyze_audio_stream(audio_signal, analysis_rate)
 
         if lpc_coeffs.size == 0:
             raise ValueError("No valid frames extracted from adaptation audio")
-
-        frame_metadata = {}
-        if processed_frames.size:
-            frame_len = processed_frames.shape[1]
-            energy = np.sum(processed_frames * processed_frames, axis=1)
-            rms = np.sqrt(energy / frame_len)
-            zero_crossings = np.count_nonzero(
-                np.signbit(processed_frames[:, :-1]) != np.signbit(processed_frames[:, 1:]),
-                axis=1,
-            )
-            frame_metadata = {
-                "energy": energy.astype(np.float32, copy=False),
-                "rms": rms.astype(np.float32, copy=False),
-                "zero_crossings": zero_crossings.astype(np.int32, copy=False),
-            }
-            if flux_values.size:
-                frame_metadata["spectral_flux"] = flux_values.astype(np.float32, copy=False)  # pylint: disable=no-member
 
         return processed_frames, lpc_coeffs, residuals, perceptual_vectors, flux_values, frame_metadata
     
@@ -1271,6 +1484,9 @@ class SpectralStateGuidedSynthesis:
             or self.lpc_coefficients is None
             or self.lpc_coefficients.size == 0
         ):
+            # Without retained frames there is no waveform to stretch or pitch.
+            if self.lpc_coefficients is not None and self.lpc_coefficients.size:
+                self.augmentation_applied = True
             return
         # If we already have ample training frames (>= 2000), skip augmentation to conserve memory and speed
         if self.training_frames.shape[0] >= 2000:
@@ -1457,11 +1673,11 @@ class SpectralStateGuidedSynthesis:
             
             # Run a few EM iterations
             for _ in range(n_em_iterations):
-                gamma, xi, log_likelihood = self._expectation_step(self.lpc_coefficients)
-                self._maximization_step(self.lpc_coefficients, gamma, xi)
-            
+                statistics = self._em_statistics(self.lpc_coefficients)
+                self._maximization_step_from_statistics(statistics)
+
             # Final log-likelihood
-            _, _, log_likelihood = self._expectation_step(self.lpc_coefficients)
+            log_likelihood = self._em_statistics(self.lpc_coefficients).log_likelihood
             
             # Compute number of free parameters
             # Transition matrix: n_states * (n_states - 1) (rows sum to 1)
@@ -1679,9 +1895,32 @@ class SpectralStateGuidedSynthesis:
         if memory_limit <= 0:
             raise ValueError("memory_limit must be > 0")
 
+    def _accumulate_gamma_statistics(self, observations, gamma, *, chunk_frames=None):
+        """Sum state-weighted moments in bounded time chunks."""
+        observations = np.asarray(observations, dtype=np.float64)
+        gamma = np.asarray(gamma, dtype=np.float64)
+        chunk = self.em_chunk_frames if chunk_frames is None else int(chunk_frames)
+        n_frames = observations.shape[0]
+        counts = np.zeros(self.n_states, dtype=np.float64)
+        mean_accumulator = np.zeros((self.n_states, self.lpc_order), dtype=np.float64)
+        second_moment = np.zeros(
+            (self.n_states, self.lpc_order, self.lpc_order), dtype=np.float64
+        )
+        for start in range(0, n_frames, chunk):
+            end = min(start + chunk, n_frames)
+            weights = gamma[start:end]
+            block = observations[start:end]
+            counts += weights.sum(axis=0)
+            mean_accumulator += weights.T @ block
+            second_moment += np.einsum(
+                "ts,ti,tj->sij", weights, block, block, optimize=True
+            )
+        return counts, mean_accumulator, second_moment
+
     def _compute_statistics_from_observations(
         self, observations, gamma, xi, sequence_starts=None
     ):
+        """Build EM sufficient statistics from explicit posteriors."""
         observations = np.asarray(observations, dtype=np.float64)
         gamma = np.asarray(gamma, dtype=np.float64)
         if observations.ndim != 2 or observations.shape[1] != self.lpc_order:
@@ -1692,13 +1931,133 @@ class SpectralStateGuidedSynthesis:
         expected_transitions = len(observations) - len(starts)
         if np.shape(xi) != (expected_transitions, self.n_states, self.n_states):
             raise ValueError("xi shape does not match observations and sequence boundaries")
-        counts = gamma.sum(axis=0)
-        mean_accumulator = gamma.T @ observations
-        second_moment = np.einsum("ts,ti,tj->sij", gamma, observations, observations, optimize=True)
+        counts, mean_accumulator, second_moment = self._accumulate_gamma_statistics(
+            observations, gamma
+        )
         transition_counts = np.asarray(xi, dtype=np.float64).sum(axis=0)
         initial_counts = gamma[starts].sum(axis=0)
-        total_frames = float(observations.shape[0])
-        return counts, transition_counts, mean_accumulator, second_moment, initial_counts, total_frames
+        return _EMStatistics(
+            state_counts=counts,
+            transition_counts=transition_counts,
+            mean_accumulator=mean_accumulator,
+            second_moment=second_moment,
+            initial_counts=initial_counts,
+            total_frames=int(observations.shape[0]),
+            n_transitions=int(expected_transitions),
+            log_likelihood=float("nan"),
+        )
+
+    def _em_statistics(self, observations, sequence_starts=None):
+        """Accumulate EM sufficient statistics without materializing ``xi``.
+
+        Forward/backward runs per sequence exactly as in :meth:`_expectation_step`,
+        but transition posteriors are summed inside the backend, so memory grows
+        with ``T * n_states`` instead of ``T * n_states ** 2``.
+        """
+        observations = np.asarray(observations, dtype=np.float64)
+        if observations.ndim != 2 or observations.shape[1] != self.lpc_order:
+            raise ValueError(f"observations must have shape (n, {self.lpc_order})")
+        if not np.all(np.isfinite(observations)):
+            raise ValueError("observations contain NaN or infinite values")
+        slices = self._sequence_slices(len(observations), sequence_starts)
+        if self.transition_matrix is None or self.initial_probabilities is None:
+            raise ValueError(_ERR_HMM_NOT_INITIALIZED)
+        if self.state_means is None or self.state_covariances is None:
+            raise ValueError("Gaussian emission parameters are not initialized")
+
+        initial = self._normalize_probabilities(self.initial_probabilities)
+        transition = self._normalize_probabilities(self.transition_matrix, axis=1)
+        log_init = np.log(np.clip(initial, np.finfo(np.float64).tiny, None))
+        log_trans = np.log(np.clip(transition, np.finfo(np.float64).tiny, None))
+        gamma = np.empty((len(observations), self.n_states), dtype=np.float64)
+        transition_counts = np.zeros((self.n_states, self.n_states), dtype=np.float64)
+        total_log_likelihood = 0.0
+
+        for start, end in slices:
+            emissions = self._compute_emission_log_probs(observations[start:end])
+            length = end - start
+            if length == 1:
+                log_posterior = log_init + emissions[0]
+                normalizer = float(logsumexp(log_posterior))
+                gamma[start] = np.exp(log_posterior - normalizer)
+                total_log_likelihood += normalizer
+                continue
+
+            if _NATIVE_BACKEND_AVAILABLE:
+                local_gamma, local_counts, log_likelihood = ssgs_native.forward_backward_statistics(
+                    np.ascontiguousarray(emissions, dtype=np.float64),
+                    np.ascontiguousarray(log_init, dtype=np.float64),
+                    np.ascontiguousarray(log_trans, dtype=np.float64),
+                )
+            else:
+                local_gamma, local_counts, log_likelihood = ssgs_core.forward_backward_statistics(
+                    emissions, log_init, log_trans, self.em_chunk_frames
+                )
+            gamma[start:end] = local_gamma
+            transition_counts += np.asarray(local_counts, dtype=np.float64)
+            total_log_likelihood += float(log_likelihood)
+
+        counts, mean_accumulator, second_moment = self._accumulate_gamma_statistics(
+            observations, gamma
+        )
+        starts = np.asarray([start for start, _ in slices], dtype=np.int64)
+        if not np.all(np.isfinite(gamma)) or not np.all(np.isfinite(transition_counts)):
+            raise FloatingPointError("forward/backward produced non-finite posteriors")
+        return _EMStatistics(
+            state_counts=counts,
+            transition_counts=transition_counts,
+            mean_accumulator=mean_accumulator,
+            second_moment=second_moment,
+            initial_counts=gamma[starts].sum(axis=0),
+            total_frames=int(len(observations)),
+            n_transitions=int(len(observations) - len(starts)),
+            log_likelihood=float(total_log_likelihood),
+        )
+
+    def _maximization_step_from_statistics(self, statistics: _EMStatistics) -> None:
+        """Apply one M-step from accumulated sufficient statistics."""
+        if not np.all(np.isfinite(statistics.state_counts)) or not np.all(
+            np.isfinite(statistics.transition_counts)
+        ):
+            raise FloatingPointError("transition occupancy contains non-finite values")
+        if np.any(statistics.state_counts < 0) or np.any(statistics.transition_counts < 0):
+            raise ValueError("posterior probabilities must be non-negative")
+
+        initial_counts = statistics.initial_counts + 1e-6
+        new_initial = self._normalize_probabilities(initial_counts)
+
+        old_transition = self._normalize_probabilities(self.transition_matrix, axis=1)
+        transition_counts = np.asarray(statistics.transition_counts, dtype=np.float64)
+        transition_prior = self.transition_pseudocount * old_transition
+        transition_counts = transition_counts + transition_prior
+        transition_rows = transition_counts.sum(axis=1, keepdims=True)
+        new_transition = np.divide(
+            transition_counts,
+            transition_rows,
+            out=old_transition.copy(),
+            where=transition_rows > 0,
+        )
+        new_transition = np.clip(new_transition, 1e-12, None)
+        new_transition = self._normalize_probabilities(new_transition, axis=1)
+
+        means = np.asarray(self.state_means, dtype=np.float64).copy()
+        covariances = np.asarray(self.state_covariances, dtype=np.float64).copy()
+        for state in range(self.n_states):
+            weight_sum = float(statistics.state_counts[state])
+            if weight_sum <= 1e-10:
+                continue
+            mean = statistics.mean_accumulator[state] / weight_sum
+            covariance = (
+                statistics.second_moment[state] / weight_sum - np.outer(mean, mean)
+            )
+            means[state] = mean
+            covariances[state] = self._regularize_covariance(covariance)
+
+        self.initial_probabilities = new_initial
+        self.transition_matrix = new_transition
+        self.state_means = means
+        self.state_covariances = covariances
+        self._reset_caches()
 
     def _bootstrap_adaptive_statistics(self):
         if self.lpc_coefficients is None or self.lpc_coefficients.size == 0:
@@ -1718,19 +2077,13 @@ class SpectralStateGuidedSynthesis:
             total_frames = float(self.n_states)
         else:
             starts = self._normalize_sequence_starts(len(self.lpc_coefficients))
-            gamma, xi, _ = self._expectation_step(
-                self.lpc_coefficients, sequence_starts=starts
-            )
-            (
-                counts,
-                transition_counts,
-                mean_accumulator,
-                second_moment,
-                initial_counts,
-                total_frames,
-            ) = self._compute_statistics_from_observations(
-                self.lpc_coefficients, gamma, xi, sequence_starts=starts
-            )
+            statistics = self._em_statistics(self.lpc_coefficients, sequence_starts=starts)
+            counts = statistics.state_counts
+            transition_counts = statistics.transition_counts
+            mean_accumulator = statistics.mean_accumulator
+            second_moment = statistics.second_moment
+            initial_counts = statistics.initial_counts
+            total_frames = float(statistics.total_frames)
 
         self._adaptive_stats = _AdaptiveStatistics(
             state_frame_counts=counts,
@@ -1744,27 +2097,13 @@ class SpectralStateGuidedSynthesis:
 
     def _update_adaptive_statistics(
         self,
-        observations,
-        gamma,
-        xi,
+        statistics: _EMStatistics,
         *,
         adaptation_rate: float,
         stability_bias: float,
-        sequence_starts=None,
     ) -> None:
         if self._adaptive_stats is None:
             self._bootstrap_adaptive_statistics()
-
-        (
-            new_counts,
-            new_transition,
-            new_mean_acc,
-            new_second_moment,
-            new_initial,
-            new_total,
-        ) = self._compute_statistics_from_observations(
-            observations, gamma, xi, sequence_starts=sequence_starts
-        )
 
         stats = self._adaptive_stats
         if stats is None:
@@ -1773,14 +2112,14 @@ class SpectralStateGuidedSynthesis:
         decay = float(adaptation_rate)
         retain = 1.0 - decay
 
-        stats.state_frame_counts = retain * stats.state_frame_counts + decay * new_counts
-        stats.transition_counts = retain * stats.transition_counts + decay * new_transition
-        stats.mean_accumulator = retain * stats.mean_accumulator + decay * new_mean_acc
+        stats.state_frame_counts = retain * stats.state_frame_counts + decay * statistics.state_counts
+        stats.transition_counts = retain * stats.transition_counts + decay * statistics.transition_counts
+        stats.mean_accumulator = retain * stats.mean_accumulator + decay * statistics.mean_accumulator
         stats.second_moment_accumulator = (
-            retain * stats.second_moment_accumulator + decay * new_second_moment
+            retain * stats.second_moment_accumulator + decay * statistics.second_moment
         )
-        stats.initial_counts = retain * stats.initial_counts + decay * new_initial
-        stats.total_frames = retain * stats.total_frames + decay * new_total
+        stats.initial_counts = retain * stats.initial_counts + decay * statistics.initial_counts
+        stats.total_frames = retain * stats.total_frames + decay * float(statistics.total_frames)
 
         # NOTE: ``stability_bias`` is intentionally NOT added to the running accumulators
         # here. Adding it on every update would grow the counts unboundedly and progressively
@@ -1842,28 +2181,52 @@ class SpectralStateGuidedSynthesis:
         memory_limit: int,
         memory_blend: float,
         rng: np.random.Generator,
+        frame_metadata=None,
     ) -> None:
-        if self.training_frames is None or self.training_frames.size == 0:
-            self.training_frames = frames
+        retain = self.retain_training_frames
+        new_metadata = dict(frame_metadata or {})
+
+        def merge_metadata(old_indices=None, new_indices=None):
+            existing_meta = self.frame_metadata or {}
+            if not existing_meta:
+                return new_metadata
+            if not new_metadata:
+                return existing_meta
+            shared = set(existing_meta) & set(new_metadata)
+            merged = {}
+            for key in shared:
+                old_values = np.asarray(existing_meta[key])
+                new_values = np.asarray(new_metadata[key])
+                if old_indices is not None:
+                    old_values = old_values[old_indices]
+                if new_indices is not None:
+                    new_values = new_values[new_indices]
+                merged[key] = np.concatenate([old_values, new_values], axis=0)
+            return merged
+
+        if self.lpc_coefficients is None or self.lpc_coefficients.size == 0:
+            self.training_frames = frames if retain else None
             self.lpc_coefficients = lpc_coeffs
             self.residual_signals = residuals
             self.perceptual_features = perceptual_vectors
             self.spectral_flux = flux_values
+            self.frame_metadata = new_metadata
             self.sequence_starts = np.array([0], dtype=np.int64)
         else:
             existing_frames = self.training_frames
-            existing_starts = self._normalize_sequence_starts(len(existing_frames))
             existing_lpc = self.lpc_coefficients
             existing_residuals = self.residual_signals
             existing_perceptual = self.perceptual_features
             existing_flux = self.spectral_flux
 
-            total_existing = existing_frames.shape[0]
-            total_new = frames.shape[0]
+            total_existing = existing_lpc.shape[0]
+            total_new = lpc_coeffs.shape[0]
             total = total_existing + total_new
+            existing_starts = self._normalize_sequence_starts(total_existing)
 
             if total <= memory_limit:
-                self.training_frames = np.concatenate([existing_frames, frames], axis=0)
+                if retain:
+                    self.training_frames = np.concatenate([existing_frames, frames], axis=0)
                 self.lpc_coefficients = np.concatenate([existing_lpc, lpc_coeffs], axis=0)
                 self.residual_signals = np.concatenate([existing_residuals, residuals], axis=0)
                 if (
@@ -1882,6 +2245,7 @@ class SpectralStateGuidedSynthesis:
                     and flux_values.size
                 ):
                     self.spectral_flux = np.concatenate([existing_flux, flux_values], axis=0)
+                self.frame_metadata = merge_metadata()
                 self.sequence_starts = np.concatenate(
                     (existing_starts, np.array([total_existing], dtype=np.int64))
                 )
@@ -1901,18 +2265,20 @@ class SpectralStateGuidedSynthesis:
                 old_indices = rng.choice(total_existing, size=target_old, replace=False)
                 new_indices = rng.choice(total_new, size=target_new, replace=False)
 
-                merged_frames = np.concatenate([existing_frames[old_indices], frames[new_indices]], axis=0)
+                if retain:
+                    merged_frames = np.concatenate([existing_frames[old_indices], frames[new_indices]], axis=0)
+                    self.training_frames = merged_frames
                 merged_lpc = np.concatenate([existing_lpc[old_indices], lpc_coeffs[new_indices]], axis=0)
                 merged_residuals = np.concatenate(
                     [existing_residuals[old_indices], residuals[new_indices]], axis=0
                 )
-                self.training_frames = merged_frames
                 self.lpc_coefficients = merged_lpc
                 self.residual_signals = merged_residuals
+                self.frame_metadata = merge_metadata(old_indices, new_indices)
                 # Reservoir samples no longer form a meaningful temporal sequence.
                 # Treat each retained frame independently rather than fabricating
                 # transitions between randomly reordered frames.
-                self.sequence_starts = np.arange(len(merged_frames), dtype=np.int64)
+                self.sequence_starts = np.arange(len(merged_lpc), dtype=np.int64)
 
                 if (
                     existing_perceptual is not None
@@ -2136,51 +2502,10 @@ class SpectralStateGuidedSynthesis:
             raise ValueError("observations and posteriors must contain only finite values")
         if np.any(gamma < 0) or np.any(xi < 0):
             raise ValueError("posterior probabilities must be non-negative")
-
-        initial_counts = gamma[np.asarray([start for start, _ in slices])].sum(axis=0) + 1e-6
-        new_initial = self._normalize_probabilities(initial_counts)
-
-        old_transition = self._normalize_probabilities(self.transition_matrix, axis=1)
-        transition_counts = xi.sum(axis=0)
-        transition_prior = self.transition_pseudocount * old_transition
-        transition_counts += transition_prior
-        transition_rows = transition_counts.sum(axis=1, keepdims=True)
-        new_transition = np.divide(
-            transition_counts,
-            transition_rows,
-            out=old_transition.copy(),
-            where=transition_rows > 0,
+        statistics = self._compute_statistics_from_observations(
+            observations, gamma, xi, sequence_starts=sequence_starts
         )
-        new_transition = np.clip(new_transition, 1e-12, None)
-        new_transition = self._normalize_probabilities(new_transition, axis=1)
-
-        # Each transition's source posterior is counted once; sequence-final frames
-        # cannot be sources because their next frame belongs to a separate recording.
-        source_mask = np.ones(n_frames, dtype=bool)
-        for _, end in slices:
-            source_mask[end - 1] = False
-        # Touching this statistic explicitly helps catch invalid transition posteriors
-        # before any parameters are modified.
-        if not np.all(np.isfinite(gamma[source_mask].sum(axis=0))):
-            raise FloatingPointError("transition occupancy contains non-finite values")
-        means = np.asarray(self.state_means, dtype=np.float64).copy()
-        covariances = np.asarray(self.state_covariances, dtype=np.float64).copy()
-        for state in range(self.n_states):
-            weights = gamma[:, state]
-            weight_sum = float(weights.sum())
-            if weight_sum <= 1e-10:
-                continue
-            mean = weights @ observations / weight_sum
-            centered = observations - mean
-            covariance = (centered * weights[:, None]).T @ centered / weight_sum
-            means[state] = mean
-            covariances[state] = self._regularize_covariance(covariance)
-
-        self.initial_probabilities = new_initial
-        self.transition_matrix = new_transition
-        self.state_means = means
-        self.state_covariances = covariances
-        self._reset_caches()
+        self._maximization_step_from_statistics(statistics)
 
     def iterative_refinement(
         self,
@@ -2221,16 +2546,18 @@ class SpectralStateGuidedSynthesis:
         starts = self._normalize_sequence_starts(len(self.lpc_coefficients))
 
         for iteration in range(int(n_iterations)):
-            gamma, xi, log_likelihood = self._expectation_step(
-                self.lpc_coefficients, sequence_starts=starts
-            )
-            occupancy = gamma.mean(axis=0)
+            statistics = self._em_statistics(self.lpc_coefficients, sequence_starts=starts)
+            log_likelihood = statistics.log_likelihood
+            occupancy = statistics.state_counts / max(float(statistics.total_frames), 1.0)
             occupancy = occupancy / max(float(occupancy.sum()), 1e-12)
             entropy = float(-np.sum(occupancy * np.log(occupancy + 1e-12)))
             smooth_matrix = self._spectral_smoothness_matrix()
             smooth_penalty = (
-                float(np.sum(xi * smooth_matrix[None, :, :]) / max(xi.shape[0], 1))
-                if xi.shape[0]
+                float(
+                    np.sum(statistics.transition_counts * smooth_matrix)
+                    / max(statistics.n_transitions, 1)
+                )
+                if statistics.n_transitions
                 else 0.0
             )
             history_entry = {
@@ -2240,9 +2567,7 @@ class SpectralStateGuidedSynthesis:
                 "avg_smoothness_penalty": smooth_penalty,
             }
             self._caches.training_history.append(history_entry)
-            self._maximization_step(
-                self.lpc_coefficients, gamma, xi, sequence_starts=starts
-            )
+            self._maximization_step_from_statistics(statistics)
 
             if verbose:
                 print(
@@ -2306,28 +2631,27 @@ class SpectralStateGuidedSynthesis:
         if self.lpc_coefficients is None or self.transition_matrix is None:
             raise ValueError("Must initialize HMM parameters first")
         starts = self._normalize_sequence_starts(len(self.lpc_coefficients))
-        gamma, xi, log_likelihood = self._expectation_step(
-            self.lpc_coefficients, sequence_starts=starts
-        )
-        occupancy = gamma.mean(axis=0)
+        statistics = self._em_statistics(self.lpc_coefficients, sequence_starts=starts)
+        occupancy = statistics.state_counts / max(float(statistics.total_frames), 1.0)
         occupancy = occupancy / max(float(occupancy.sum()), 1e-12)
         entropy = float(-np.sum(occupancy * np.log(occupancy + 1e-12)))
         smooth_matrix = self._spectral_smoothness_matrix()
         smooth_penalty = (
-            float(np.sum(xi * smooth_matrix[None, :, :]) / max(xi.shape[0], 1))
-            if xi.shape[0]
+            float(
+                np.sum(statistics.transition_counts * smooth_matrix)
+                / max(statistics.n_transitions, 1)
+            )
+            if statistics.n_transitions
             else 0.0
         )
-        self._maximization_step(
-            self.lpc_coefficients, gamma, xi, sequence_starts=starts
-        )
+        self._maximization_step_from_statistics(statistics)
         self._caches.training_history.append({
             "iteration": len(self._caches.training_history) + 1,
-            "log_likelihood": float(log_likelihood),
+            "log_likelihood": float(statistics.log_likelihood),
             "occupancy_entropy": entropy,
             "avg_smoothness_penalty": smooth_penalty,
         })
-        return float(log_likelihood), entropy, smooth_penalty
+        return float(statistics.log_likelihood), entropy, smooth_penalty
 
     def identify_graph_constraints(self, min_state_probability=1e-4):
         """Rehome dormant states and guarantee a finite row-stochastic transition graph.
@@ -2444,7 +2768,13 @@ class SpectralStateGuidedSynthesis:
             self._caches.smoothness = distances / scale
         return self._caches.smoothness
     
-    def _a_star_search(self, target_duration_frames, max_expanded=10000):
+    def _resolve_decode_objective(self, objective=None):
+        value = self.decode_objective if objective is None else objective
+        if not isinstance(value, str) or value.casefold() not in _DECODE_OBJECTIVES:
+            raise ValueError("decode_objective must be 'weighted' or 'smoothness_first'")
+        return _DECODE_OBJECTIVES[value.casefold()]
+
+    def _a_star_search(self, target_duration_frames, max_expanded=10000, objective=None):
         """
         Phase 2, Step 5: State sequence decoding using smoothness-aware dynamic programming
         
@@ -2455,12 +2785,14 @@ class SpectralStateGuidedSynthesis:
         Args:
             target_duration_frames: Target number of frames
             max_expanded: Maximum number of nodes to expand (reserved for future use)
+            objective: Optional override of ``self.decode_objective``
             
         Returns:
             optimal_state_sequence: Most probable state sequence
         """
         if isinstance(target_duration_frames, (bool, np.bool_)) or not isinstance(target_duration_frames, (int, np.integer)) or target_duration_frames <= 0:
             raise ValueError("target_duration_frames must be a positive integer")
+        objective = self._resolve_decode_objective(objective)
         # Use the compiled native decode when available (identical output to the
         # Python decoders, but ~170x faster on the synthesis hot path).
         if _NATIVE_BACKEND_AVAILABLE:
@@ -2473,160 +2805,386 @@ class SpectralStateGuidedSynthesis:
                 initial_cost,
                 self.smoothness_weight,
                 target_duration_frames,
+                objective=objective,
             )
 
         # Fallback: cached Python decoder (used only when the native .so is absent)
         if self._caches.transition_cost is not None:
-            return self._decode_state_sequence_cached(target_duration_frames)
-        return self._decode_state_sequence(target_duration_frames)
+            return self._decode_state_sequence_cached(target_duration_frames, objective=objective)
+        return self._decode_state_sequence(target_duration_frames, objective=objective)
 
-    def _decode_state_sequence(self, target_frames):
-        """Deterministic dynamic-programming decode with smoothness-first objective."""
+    @staticmethod
+    def _viterbi_decode(total_cost, initial_cost, target_frames):
+        """Plain minimum-cost decode; ties resolve to the lowest state index."""
+        n_states = total_cost.shape[0]
+        dp = np.empty((target_frames, n_states), dtype=np.float64)
+        backpointer = np.zeros((target_frames, n_states), dtype=np.int32)
+        dp[0] = initial_cost
+        for t in range(1, target_frames):
+            costs = dp[t - 1][:, None] + total_cost
+            backpointer[t] = np.argmin(costs, axis=0)
+            dp[t] = np.min(costs, axis=0)
+        end_state = int(np.argmin(dp[-1]))
+        path = [0] * target_frames
+        path[-1] = end_state
+        for t in range(target_frames - 1, 0, -1):
+            end_state = int(backpointer[t, end_state])
+            path[t - 1] = end_state
+        return path
+
+    @staticmethod
+    def _lexicographic_decode(total_cost, smoothness, initial_cost, target_frames, tolerance=1e-9):
+        """Smoothness-first decode: minimize smoothness sum, then total cost."""
+        n_states = total_cost.shape[0]
+        dp_smooth = np.empty((target_frames, n_states), dtype=np.float64)
+        dp_total = np.empty((target_frames, n_states), dtype=np.float64)
+        backpointer = np.zeros((target_frames, n_states), dtype=np.int32)
+        dp_smooth[0] = 0.0
+        dp_total[0] = initial_cost
+
+        for t in range(1, target_frames):
+            for j in range(n_states):
+                smooth_candidates = dp_smooth[t - 1] + smoothness[:, j]
+                min_smooth = float(np.min(smooth_candidates))
+                candidate_mask = smooth_candidates <= (min_smooth + tolerance)
+                total_candidates = dp_total[t - 1] + total_cost[:, j]
+                candidate_indices = np.where(candidate_mask)[0]
+                best_local = candidate_indices[
+                    int(np.argmin(total_candidates[candidate_mask]))
+                ]
+                dp_smooth[t, j] = min_smooth
+                dp_total[t, j] = total_candidates[best_local]
+                backpointer[t, j] = best_local
+
+        final_smooth = dp_smooth[-1]
+        min_smooth = float(np.min(final_smooth))
+        final_mask = final_smooth <= (min_smooth + tolerance)
+        end_state = int(np.where(final_mask)[0][np.argmin(dp_total[-1][final_mask])])
+
+        path = [0] * target_frames
+        path[-1] = end_state
+        for t in range(target_frames - 1, 0, -1):
+            end_state = int(backpointer[t, end_state])
+            path[t - 1] = end_state
+        return path
+
+    def _decode_state_sequence(self, target_frames, objective=None):
+        """Deterministic dynamic-programming decode with the configured objective."""
         if self.transition_matrix is None or self.initial_probabilities is None:
             raise ValueError(_ERR_HMM_NOT_INITIALIZED)
+        objective = self._resolve_decode_objective(objective)
 
         initial_cost = -np.log(self.initial_probabilities + 1e-12)
-        transition_cost = -np.log(self.transition_matrix + 1e-12)
+        base_transition = -np.log(self.transition_matrix + 1e-12)
         psycho_weight = self._compute_psychoacoustic_weight()
-        transition_cost = transition_cost + 0.25 * psycho_weight[np.newaxis, :]
+        base_transition = base_transition + 0.25 * psycho_weight[np.newaxis, :]
         smoothness = self._spectral_smoothness_matrix()
+        total_cost = base_transition + self.smoothness_weight * smoothness
 
         if _NATIVE_BACKEND_AVAILABLE:
-            path = ssgs_native.decode_sequence(
-                transition_cost,
+            return ssgs_native.decode_sequence(
+                total_cost,
                 smoothness,
                 initial_cost,
                 self.smoothness_weight,
                 target_frames,
-            )
-            return path
-
-        if self.smoothness_weight <= 0.0:
-            dp = np.empty((target_frames, self.n_states), dtype=np.float64)
-            backpointer = np.zeros((target_frames, self.n_states), dtype=np.int32)
-            dp[0] = initial_cost
-
-            for t in range(1, target_frames):
-                costs = dp[t - 1][:, None] + transition_cost
-                backpointer[t] = np.argmin(costs, axis=0)
-                dp[t] = np.min(costs, axis=0)
-
-            end_state = int(np.argmin(dp[-1]))
-        else:
-            dp_smooth = np.empty((target_frames, self.n_states), dtype=np.float64)
-            dp_total = np.empty((target_frames, self.n_states), dtype=np.float64)
-            backpointer = np.zeros((target_frames, self.n_states), dtype=np.int32)
-            dp_smooth[0] = 0.0
-            dp_total[0] = initial_cost
-
-            tolerance = 1e-9
-
-            for t in range(1, target_frames):
-                for j in range(self.n_states):
-                    smooth_candidates = dp_smooth[t - 1] + smoothness[:, j]
-                    min_smooth = float(np.min(smooth_candidates))
-                    candidate_mask = smooth_candidates <= (min_smooth + tolerance)
-                    total_candidates = (
-                        dp_total[t - 1]
-                        + transition_cost[:, j]
-                        + self.smoothness_weight * smoothness[:, j]
-                    )
-                    candidate_indices = np.where(candidate_mask)[0]
-                    best_local = candidate_indices[
-                        int(np.argmin(total_candidates[candidate_mask]))
-                    ]
-                    dp_smooth[t, j] = min_smooth
-                    dp_total[t, j] = total_candidates[best_local]
-                    backpointer[t, j] = best_local
-
-            final_smooth = dp_smooth[-1]
-            min_smooth = float(np.min(final_smooth))
-            final_mask = final_smooth <= (min_smooth + tolerance)
-            end_state = int(
-                np.where(final_mask)[0][np.argmin(dp_total[-1][final_mask])]
+                objective=objective,
             )
 
-        path = [0] * target_frames
-        path[-1] = end_state
+        if objective == "weighted" or self.smoothness_weight <= 0.0:
+            return self._viterbi_decode(total_cost, initial_cost, target_frames)
+        return self._lexicographic_decode(total_cost, smoothness, initial_cost, target_frames)
 
-        for t in range(target_frames - 1, 0, -1):
-            end_state = backpointer[t, end_state]
-            path[t - 1] = end_state
-
-        return path
-    
-    def _decode_state_sequence_cached(self, target_frames):
+    def _decode_state_sequence_cached(self, target_frames, objective=None):
         """Cached version of state sequence decoding using pre-computed transition costs.
 
         This must produce results identical to :meth:`_decode_state_sequence`; caching is
         only a performance optimization. The cached ``transition_cost`` folds in the term
-        ``smoothness_weight * smoothness``, so we recover the base transition cost (without
-        that term) to preserve the exact smoothness-first lexicographic ordering.
+        ``smoothness_weight * smoothness``, so it is already the full weighted cost.
         """
         if self.transition_matrix is None or self.initial_probabilities is None:
             raise ValueError(_ERR_HMM_NOT_INITIALIZED)
+        objective = self._resolve_decode_objective(objective)
 
-        transition_cost = self._caches.transition_cost
+        total_cost = self._caches.transition_cost
+        if total_cost is None:
+            return self._decode_state_sequence(target_frames, objective=objective)
         smoothness = self._spectral_smoothness_matrix()
         initial_cost = -np.log(self.initial_probabilities + 1e-12)
 
-        if self.smoothness_weight <= 0.0:
-            dp = np.empty((target_frames, self.n_states), dtype=np.float64)
-            backpointer = np.zeros((target_frames, self.n_states), dtype=np.int32)
-            dp[0] = initial_cost
+        if objective == "weighted" or self.smoothness_weight <= 0.0:
+            return self._viterbi_decode(total_cost, initial_cost, target_frames)
+        return self._lexicographic_decode(total_cost, smoothness, initial_cost, target_frames)
 
-            for t in range(1, target_frames):
-                costs = dp[t - 1][:, None] + transition_cost
-                backpointer[t] = np.argmin(costs, axis=0)
-                dp[t] = np.min(costs, axis=0)
+    def _estimate_frame_pitch(self, frames, fmin=60.0, fmax=500.0, voicing_threshold=0.5):
+        """Estimate pitch period (samples) and voicing per frame via autocorrelation.
 
-            end_state = int(np.argmin(dp[-1]))
-        else:
-            # Recover the base transition cost (transition + psychoacoustic only) so the
-            # total cost used for tie-breaking matches _decode_state_sequence exactly.
-            base_transition = transition_cost - self.smoothness_weight * smoothness
+        Returns ``(period, voiced)`` arrays. Periods are 0 for unvoiced frames.
+        The smallest lag within 85% of the autocorrelation peak is preferred,
+        which reduces octave-down errors on harmonic material.
+        """
+        frames = np.asarray(frames, dtype=np.float64)
+        if frames.ndim != 2:
+            raise ValueError("frames must be 2-D")
+        n_frames, frame_len = frames.shape
+        periods = np.zeros(n_frames, dtype=np.float64)
+        voiced = np.zeros(n_frames, dtype=bool)
+        if n_frames == 0:
+            return periods, voiced
+        sample_rate = float(self.sample_rate or 16000)
+        min_lag = max(2, int(np.floor(sample_rate / float(fmax))))
+        max_lag = min(int(np.ceil(sample_rate / float(fmin))), frame_len // 2)
+        if max_lag <= min_lag:
+            return periods, voiced
 
-            dp_smooth = np.empty((target_frames, self.n_states), dtype=np.float64)
-            dp_total = np.empty((target_frames, self.n_states), dtype=np.float64)
-            backpointer = np.zeros((target_frames, self.n_states), dtype=np.int32)
-            dp_smooth[0] = 0.0
-            dp_total[0] = initial_cost
+        window = np.hanning(frame_len)
+        n_fft = 1 << (2 * frame_len - 1).bit_length()
+        spectrum = np.fft.rfft(frames * window, n_fft, axis=1)
+        acf = np.fft.irfft(spectrum * np.conj(spectrum), n_fft, axis=1)[:, : max_lag + 1]
+        energy = np.maximum(acf[:, :1], np.finfo(np.float64).tiny)
+        normalized = acf / energy
+        segment = normalized[:, min_lag : max_lag + 1]
+        best = np.argmax(segment, axis=1)
+        best_value = segment[np.arange(n_frames), best]
+        threshold = 0.85 * best_value
+        above = segment >= threshold[:, None]
+        first = np.argmax(above, axis=1)
+        voiced = best_value >= float(voicing_threshold)
+        periods = np.where(voiced, (first + min_lag).astype(np.float64), 0.0)
+        return periods, voiced
 
-            tolerance = 1e-9
+    def _compute_state_dynamics(self):
+        """Estimate per-state energy, pitch and voicing from training artifacts.
 
-            for t in range(1, target_frames):
-                for j in range(self.n_states):
-                    smooth_candidates = dp_smooth[t - 1] + smoothness[:, j]
-                    min_smooth = float(np.min(smooth_candidates))
-                    candidate_mask = smooth_candidates <= (min_smooth + tolerance)
-                    total_candidates = (
-                        dp_total[t - 1]
-                        + base_transition[:, j]
-                        + self.smoothness_weight * smoothness[:, j]
-                    )
-                    candidate_indices = np.where(candidate_mask)[0]
-                    best_local = candidate_indices[
-                        int(np.argmin(total_candidates[candidate_mask]))
-                    ]
-                    dp_smooth[t, j] = min_smooth
-                    dp_total[t, j] = total_candidates[best_local]
-                    backpointer[t, j] = best_local
+        Results are cached until model parameters or training artifacts change.
+        When no artifacts are available, a persisted profile is used if one was
+        loaded from a model file; otherwise states fall back to fixed unvoiced
+        noise and the training level is unknown.
+        """
+        if self._caches.state_dynamics is not None:
+            return self._caches.state_dynamics
 
-            final_smooth = dp_smooth[-1]
-            min_smooth = float(np.min(final_smooth))
-            final_mask = final_smooth <= (min_smooth + tolerance)
-            end_state = int(
-                np.where(final_mask)[0][np.argmin(dp_total[-1][final_mask])]
+        n_states = self.n_states
+        residual_rms = np.full(n_states, _DEFAULT_EXCITATION_RMS, dtype=np.float64)
+        frame_rms = np.zeros(n_states, dtype=np.float64)
+        pitch_period = np.zeros(n_states, dtype=np.float64)
+        voiced_fraction = np.zeros(n_states, dtype=np.float64)
+        corpus_rms: Optional[float] = None
+        from_artifacts = False
+
+        lpc = self.lpc_coefficients
+        residuals = self.residual_signals
+        assignments = self._estimate_state_assignments()
+        metadata = self.frame_metadata or {}
+        rms_meta = metadata.get("rms")
+
+        if (
+            lpc is not None
+            and lpc.size
+            and assignments is not None
+            and residuals is not None
+            and residuals.size
+            and len(residuals) == len(lpc)
+        ):
+            from_artifacts = True
+            residual_energy = np.mean(
+                residuals.astype(np.float64, copy=False) ** 2, axis=1
             )
+            global_residual_rms = float(np.sqrt(np.mean(residual_energy)))
+            has_rms = rms_meta is not None and len(rms_meta) == len(lpc)
+            if has_rms:
+                corpus_rms = float(np.sqrt(np.mean(rms_meta.astype(np.float64) ** 2)))
+            frames = self.training_frames
+            can_pitch = frames is not None and len(frames) == len(lpc)
 
-        path = [0] * target_frames
-        path[-1] = end_state
+            for state in range(n_states):
+                mask = assignments == state
+                if not np.any(mask):
+                    residual_rms[state] = global_residual_rms
+                    if has_rms:
+                        frame_rms[state] = corpus_rms
+                    continue
+                residual_rms[state] = float(np.sqrt(np.mean(residual_energy[mask])))
+                if has_rms:
+                    frame_rms[state] = float(
+                        np.sqrt(np.mean(rms_meta[mask].astype(np.float64) ** 2))
+                    )
+                if can_pitch:
+                    indices = np.flatnonzero(mask)
+                    if indices.size > _DYNAMICS_MAX_FRAMES_PER_STATE:
+                        picks = np.linspace(
+                            0, indices.size - 1, _DYNAMICS_MAX_FRAMES_PER_STATE
+                        ).astype(np.int64)
+                        indices = indices[picks]
+                    periods, voiced = self._estimate_frame_pitch(frames[indices])
+                    voiced_fraction[state] = float(np.mean(voiced))
+                    if np.any(voiced):
+                        pitch_period[state] = float(np.median(periods[voiced]))
 
-        for t in range(target_frames - 1, 0, -1):
-            end_state = backpointer[t, end_state]
-            path[t - 1] = end_state
+        if not from_artifacts and self._persisted_dynamics is not None:
+            persisted = self._persisted_dynamics
+            if len(persisted.residual_rms) == n_states:
+                dynamics = _StateDynamics(
+                    residual_rms=persisted.residual_rms.copy(),
+                    frame_rms=persisted.frame_rms.copy(),
+                    pitch_period=persisted.pitch_period.copy(),
+                    voiced_fraction=persisted.voiced_fraction.copy(),
+                    corpus_rms=persisted.corpus_rms,
+                    from_artifacts=True,
+                )
+                self._caches.state_dynamics = dynamics
+                return dynamics
 
-        return path
+        dynamics = _StateDynamics(
+            residual_rms=residual_rms,
+            frame_rms=frame_rms,
+            pitch_period=pitch_period,
+            voiced_fraction=voiced_fraction,
+            corpus_rms=corpus_rms,
+            from_artifacts=from_artifacts,
+        )
+        self._caches.state_dynamics = dynamics
+        return dynamics
+
+    def _training_corpus_rms(self):
+        """RMS of the training corpus, or ``None`` when it cannot be determined."""
+        dynamics = self._compute_state_dynamics()
+        if dynamics.corpus_rms is not None and dynamics.corpus_rms > 0:
+            return float(dynamics.corpus_rms)
+        return None
+
+    def _state_conditioned_excitation(
+        self,
+        state,
+        duration_samples,
+        rng=None,
+        continuity: Optional[_ExcitationContinuity] = None,
+    ):
+        """Excitation driven by measured per-state energy, pitch and voicing.
+
+        Voiced states receive a phase-continuous pulse train at the state's median
+        pitch period; unvoiced states receive Gaussian noise. In both cases the
+        block is scaled to the state's mean residual RMS so synthesis level
+        follows the training data instead of a fixed constant.
+        """
+        if not isinstance(state, (int, np.integer)) or not 0 <= int(state) < self.n_states:
+            raise ValueError("state index is out of range")
+        if isinstance(duration_samples, (bool, np.bool_)) or not isinstance(duration_samples, (int, np.integer)) or duration_samples <= 0:
+            raise ValueError("duration_samples must be a positive integer")
+        duration_samples = int(duration_samples)
+        rng = rng if rng is not None else self._rng
+        dynamics = self._compute_state_dynamics()
+        state = int(state)
+        target_rms = float(dynamics.residual_rms[state])
+        if not np.isfinite(target_rms) or target_rms <= 0:
+            target_rms = _DEFAULT_EXCITATION_RMS
+
+        period = float(dynamics.pitch_period[state])
+        if dynamics.voiced[state] and period >= 2.0:
+            if continuity is None:
+                continuity = _ExcitationContinuity()
+            if continuity.state != state:
+                continuity.state = state
+                continuity.phase = 0.0
+            excitation = np.zeros(duration_samples, dtype=np.float64)
+            # Jitter and shimmer keep the pulse train from sounding mechanical.
+            jitter_scale = 0.012 * period
+            amplitude = 1.0
+            position = continuity.phase * period
+            while position < duration_samples:
+                index = int(position)
+                if 0 <= index < duration_samples:
+                    excitation[index] += amplitude
+                position += max(2.0, period + rng.normal(0.0, jitter_scale))
+                amplitude = float(np.clip(amplitude + rng.normal(0.0, 0.05), 0.6, 1.4))
+            continuity.phase = float((position - duration_samples) / period % 1.0)
+            # Light smoothing limits aliasing from unit impulses.
+            excitation = np.convolve(excitation, np.array([0.25, 0.5, 0.25]), mode="same")
+            excitation += 0.05 * rng.standard_normal(duration_samples) * np.sqrt(np.mean(excitation ** 2) + 1e-12)
+        else:
+            if continuity is not None:
+                continuity.state = state
+                continuity.phase = 0.0
+            excitation = rng.standard_normal(duration_samples)
+
+        excitation = excitation - np.mean(excitation)
+        rms = float(np.sqrt(np.mean(excitation ** 2)))
+        if rms > np.finfo(np.float64).tiny:
+            excitation = excitation * (target_rms / rms)
+        else:
+            excitation = np.zeros(duration_samples, dtype=np.float64)
+        return excitation.astype(np.float32)
+
+    def _apply_output_gain(self, audio, policy=None, *, peak_ceiling=0.98):
+        """Apply the configured output level policy.
+
+        ``match_training`` scales the render to the training corpus RMS and only
+        reduces gain when the peak would exceed ``peak_ceiling``. ``legacy``
+        reproduces the former peak floor and ``none`` leaves the level alone.
+        """
+        policy = self.gain_policy if policy is None else policy
+        if not isinstance(policy, str) or policy.casefold() not in _GAIN_POLICIES:
+            raise ValueError(f"gain_policy must be one of {_GAIN_POLICIES}")
+        policy = policy.casefold()
+        if policy == "legacy":
+            return self._apply_gain_floor(audio, minimum_peak=0.75, target_peak=0.9)
+        arr = np.asarray(audio, dtype=np.float32)
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+        if arr.size == 0 or policy == "none":
+            return arr
+        if not np.isfinite(peak_ceiling) or not 0.0 < peak_ceiling <= 1.0:
+            raise ValueError("peak_ceiling must be in (0, 1]")
+        target_rms = self._training_corpus_rms()
+        if target_rms is None:
+            # No reference level is available; leave the calibrated level alone.
+            return arr
+        rms = float(np.sqrt(np.mean(arr.astype(np.float64) ** 2)))
+        if rms <= np.finfo(np.float32).tiny:
+            return arr
+        scaled = arr.astype(np.float64) * (target_rms / rms)
+        peak = float(np.max(np.abs(scaled)))
+        if peak > peak_ceiling:
+            scaled *= peak_ceiling / peak
+        return scaled.astype(np.float32)
+
+    def _lpc_synthesis_interpolated(
+        self, excitation, previous_coeffs, current_coeffs, zi, sub_block=32
+    ):
+        """Filter one hop while blending stable reflection coefficients.
+
+        The blend runs in the reflection-coefficient domain, where convex
+        combinations of stable filters stay stable, and is applied in
+        ``sub_block``-sample segments to keep the cost bounded.
+        """
+        excitation = np.asarray(excitation, dtype=np.float64)
+        if excitation.ndim != 1 or not np.all(np.isfinite(excitation)):
+            raise ValueError("excitation must be a finite 1-D array")
+        previous_reflections = self._lpc_to_reflection(np.asarray(previous_coeffs, dtype=np.float64))
+        current_reflections = self._lpc_to_reflection(np.asarray(current_coeffs, dtype=np.float64))
+        if previous_reflections is None or current_reflections is None:
+            return self._lpc_synthesis_filter(excitation, current_coeffs, zi=zi)
+        order = len(current_reflections)
+        zi = np.zeros(order, dtype=np.float64) if zi is None else np.asarray(zi, dtype=np.float64)
+        if zi.shape != (order,) or not np.all(np.isfinite(zi)):
+            raise ValueError(f"zi must be finite with shape ({order},)")
+
+        n_samples = excitation.size
+        n_segments = max(1, int(math.ceil(n_samples / float(sub_block))))
+        synthesized = np.empty(n_samples, dtype=np.float64)
+        for segment in range(n_segments):
+            start = segment * sub_block
+            end = min(start + sub_block, n_samples)
+            alpha = (segment + 0.5) / n_segments
+            blended = (1.0 - alpha) * previous_reflections + alpha * current_reflections
+            direct = self._reflection_to_lpc(blended)
+            filter_coeffs = np.concatenate(([1.0], direct))
+            block, zi = signal.lfilter(
+                [1.0], filter_coeffs, excitation[start:end], zi=zi
+            )
+            synthesized[start:end] = block
+        synthesized = np.nan_to_num(synthesized, nan=0.0, posinf=1e6, neginf=-1e6)
+        synthesized = np.clip(synthesized, -1e6, 1e6).astype(np.float32)
+        return synthesized, np.asarray(zi, dtype=np.float64)
 
     def _state_spectral_prototypes(self, rng=None, seed=None):
         """Build state LPC/residual prototypes; cache only data-derived results."""
@@ -2802,6 +3360,45 @@ class SpectralStateGuidedSynthesis:
         return excitation
     
     @staticmethod
+    def _lpc_to_reflection(lpc_coeffs, max_k=0.995):
+        """Step-down recursion returning clamped reflection coefficients.
+
+        Returns ``None`` when the input cannot be converted (non-finite values).
+        """
+        order = len(lpc_coeffs)
+        current = np.concatenate(([1.0], np.asarray(lpc_coeffs, dtype=np.float64)))
+        reflections = np.zeros(order, dtype=np.float64)
+        for index in range(order, 0, -1):
+            reflection = float(np.clip(current[index], -max_k, max_k))
+            reflections[index - 1] = reflection
+            denominator = max(1.0 - reflection * reflection, 1.0 - max_k * max_k)
+            previous = np.zeros(index, dtype=np.float64)
+            previous[0] = 1.0
+            for coefficient in range(1, index):
+                previous[coefficient] = (
+                    current[coefficient] - reflection * current[index - coefficient]
+                ) / denominator
+            if not np.all(np.isfinite(previous)):
+                return None
+            current = previous
+        return reflections
+
+    @staticmethod
+    def _reflection_to_lpc(reflections):
+        """Step-up recursion converting reflection coefficients to direct form."""
+        stable = np.array([1.0], dtype=np.float64)
+        for index, reflection in enumerate(np.asarray(reflections, dtype=np.float64)):
+            updated = np.zeros(index + 2, dtype=np.float64)
+            updated[0] = 1.0
+            for coefficient in range(1, index + 1):
+                updated[coefficient] = (
+                    stable[coefficient] + reflection * stable[index + 1 - coefficient]
+                )
+            updated[index + 1] = reflection
+            stable = updated
+        return stable[1:]
+
+    @staticmethod
     def _stabilize_lpc(lpc_coeffs, max_k=0.995):
         """Clamp reflection coefficients and reconstruct a stable AR polynomial."""
         original = np.asarray(lpc_coeffs)
@@ -2814,37 +3411,10 @@ class SpectralStateGuidedSynthesis:
         if not np.all(np.isfinite(original)):
             return np.zeros_like(original)
 
-        order = original.size
-        direct = np.concatenate(([1.0], original.astype(np.float64, copy=False)))
-        current = direct.copy()
-        reflections = np.zeros(order, dtype=np.float64)
-        # Step-down Levinson recursion. Clamp before division so malformed or
-        # unstable input cannot create a negative prediction-error denominator.
-        for index in range(order, 0, -1):
-            reflection = float(np.clip(current[index], -max_k, max_k))
-            reflections[index - 1] = reflection
-            denominator = max(1.0 - reflection * reflection, 1.0 - max_k * max_k)
-            previous = np.zeros(index, dtype=np.float64)
-            previous[0] = 1.0
-            for coefficient in range(1, index):
-                previous[coefficient] = (
-                    current[coefficient] - reflection * current[index - coefficient]
-                ) / denominator
-            if not np.all(np.isfinite(previous)):
-                return np.zeros_like(original)
-            current = previous
-
-        stable = np.array([1.0], dtype=np.float64)
-        for index, reflection in enumerate(reflections):
-            updated = np.zeros(index + 2, dtype=np.float64)
-            updated[0] = 1.0
-            for coefficient in range(1, index + 1):
-                updated[coefficient] = (
-                    stable[coefficient] + reflection * stable[index + 1 - coefficient]
-                )
-            updated[index + 1] = reflection
-            stable = updated
-        result = stable[1:]
+        reflections = SpectralStateGuidedSynthesis._lpc_to_reflection(original, max_k)
+        if reflections is None:
+            return np.zeros_like(original)
+        result = SpectralStateGuidedSynthesis._reflection_to_lpc(reflections)
         if not np.all(np.isfinite(result)):
             return np.zeros_like(original)
         return result.astype(original.dtype if original.dtype.kind == "f" else np.float64)
@@ -2912,13 +3482,20 @@ class SpectralStateGuidedSynthesis:
             return arr
         return (arr * (target_level / peak)).astype(np.float32, copy=False)
 
-    def _get_training_residual_for_state(self, state, rng=None, n_samples=None):
+    def _get_training_residual_for_state(self, state, rng=None, n_samples=None, *, strict=False):
         """
         Get a representative residual from training data for a given state.
+
+        This reuses stored training excitation for the state; it is *not* an
+        aligned reconstruction of any particular recording (see
+        :meth:`resynthesize` for that). With ``strict=True`` a missing residual
+        artifact raises instead of silently substituting synthetic noise.
 
         Args:
             state: HMM state index
             rng: Random number generator (optional)
+            n_samples: Length of the returned block (default: hop size)
+            strict: Raise when no training residuals are available
 
         Returns:
             residual: Training residual signal for this state
@@ -2932,6 +3509,12 @@ class SpectralStateGuidedSynthesis:
             raise ValueError("n_samples must be positive")
 
         if self.residual_signals is None or self.residual_signals.size == 0:
+            if strict:
+                raise ValueError(
+                    "fidelity > 0 reuses training residuals, but this model has none. "
+                    "Save or load it with training artifacts, or use resynthesize() "
+                    "for aligned reconstruction."
+                )
             return rng.standard_normal(target_length).astype(np.float32) * 0.05
 
         assignments = self._estimate_state_assignments()
@@ -3010,7 +3593,7 @@ class SpectralStateGuidedSynthesis:
             preview = signal.resample_poly(
                 preview, output_rate // divisor, analysis_rate // divisor
             ).astype(np.float32, copy=False)
-        preview = self._apply_gain_floor(preview, minimum_peak=0.75, target_peak=0.9)
+        preview = self._apply_output_gain(preview)
         return preview.astype(np.float32, copy=False), output_rate
 
     def _validate_state_sequence(self, state_sequence, target_frames, *, allow_pad=False):
@@ -3068,6 +3651,35 @@ class SpectralStateGuidedSynthesis:
             path.append(state)
         return path
 
+    def _excitation_block(
+        self,
+        state,
+        excitation_type,
+        fidelity,
+        rng,
+        continuity: Optional[_ExcitationContinuity] = None,
+    ):
+        """Return one hop of excitation for ``state``."""
+        def synthetic():
+            if excitation_type == "Karplus-Strong":
+                return self._karplus_strong_excitation(state, self.hop_size, rng=rng)
+            if excitation_type == "Wavelet":
+                return self._wavelet_excitation(state, self.hop_size, rng=rng)
+            return self._state_conditioned_excitation(
+                state, self.hop_size, rng=rng, continuity=continuity
+            )
+
+        if fidelity >= 1.0:
+            return self._get_training_residual_for_state(
+                state, rng=rng, n_samples=self.hop_size, strict=True
+            )
+        if fidelity <= 0.0:
+            return synthetic()
+        residual = self._get_training_residual_for_state(
+            state, rng=rng, n_samples=self.hop_size, strict=True
+        )
+        return fidelity * residual + (1.0 - fidelity) * synthetic()
+
     def synthesize_audio(
         self,
         target_duration_seconds,
@@ -3079,8 +3691,17 @@ class SpectralStateGuidedSynthesis:
         temperature=1.0,
         rng=None,
         seed=None,
+        decode_objective=None,
+        gain_policy=None,
+        boundary_mode=None,
     ):
-        """Generate exactly the requested duration, with rate-correct resampling."""
+        """Generate exactly the requested duration, with rate-correct resampling.
+
+        ``fidelity`` blends stored training excitation into the synthesis. It
+        selects residuals *by state*, so it can reproduce training material but
+        is not a reconstruction of a specific recording; use
+        :meth:`resynthesize` for aligned analysis/resynthesis.
+        """
         if self.transition_matrix is None or self.initial_probabilities is None:
             raise ValueError("Must train the model first using extract_features() and iterative_refinement()")
         if isinstance(target_duration_seconds, (bool, np.bool_)) or not isinstance(target_duration_seconds, (int, float, np.number)) or not np.isfinite(target_duration_seconds) or target_duration_seconds <= 0:
@@ -3090,17 +3711,30 @@ class SpectralStateGuidedSynthesis:
             raise ValueError("fidelity must be a finite number between 0.0 and 1.0")
         if isinstance(temperature, (bool, np.bool_)) or not isinstance(temperature, (int, float, np.number)) or not np.isfinite(temperature) or temperature <= 0:
             raise ValueError("temperature must be finite and greater than zero")
-        excitation_map = {
-            "karplus-strong": "Karplus-Strong",
-            "wavelet": "Wavelet",
-        }
-        if not isinstance(excitation_type, str) or excitation_type.casefold() not in excitation_map:
-            raise ValueError("excitation_type must be 'Karplus-Strong' or 'Wavelet'")
-        excitation_type = excitation_map[excitation_type.casefold()]
+        if not isinstance(excitation_type, str) or excitation_type.casefold() not in _EXCITATION_TYPES:
+            raise ValueError(
+                "excitation_type must be 'Karplus-Strong', 'Wavelet' or 'State-Conditioned'"
+            )
+        excitation_type = _EXCITATION_TYPES[excitation_type.casefold()]
         method_aliases = {"viterbi": "viterbi", "stochastic": "stochastic", "markov": "stochastic", "sample": "stochastic"}
         if not isinstance(method, str) or method.casefold() not in method_aliases:
             raise ValueError("method must be 'viterbi' or 'stochastic'/'markov'")
         method = method_aliases[method.casefold()]
+        objective = self._resolve_decode_objective(decode_objective)
+        boundary = self.boundary_mode if boundary_mode is None else boundary_mode
+        if not isinstance(boundary, str) or boundary.casefold() not in _BOUNDARY_MODES:
+            raise ValueError(f"boundary_mode must be one of {_BOUNDARY_MODES}")
+        boundary = boundary.casefold()
+        if gain_policy is not None and (
+            not isinstance(gain_policy, str) or gain_policy.casefold() not in _GAIN_POLICIES
+        ):
+            raise ValueError(f"gain_policy must be one of {_GAIN_POLICIES}")
+        if fidelity > 0.0 and (self.residual_signals is None or self.residual_signals.size == 0):
+            raise ValueError(
+                "fidelity > 0 reuses training residuals, but this model has none. "
+                "Save or load it with training artifacts, or use resynthesize() "
+                "for aligned reconstruction."
+            )
 
         _, _, state_means, state_covariances = self._validated_model_parameters()
 
@@ -3119,33 +3753,49 @@ class SpectralStateGuidedSynthesis:
                 target_frames, temperature=temperature, rng=rng
             )
         else:
-            sequence = self._a_star_search(target_frames)
+            sequence = self._a_star_search(target_frames, objective=objective)
+
+        interpolate = "interpolate" in boundary
+        overlap = min(self.hop_size // 4, 64) if "crossfade" in boundary else 0
+        if overlap > 1:
+            fade_in = np.sin(np.linspace(0.0, np.pi / 2.0, overlap))
+            fade_out = np.cos(np.linspace(0.0, np.pi / 2.0, overlap))
+        else:
+            fade_in = fade_out = None
 
         audio = np.zeros(target_frames * self.hop_size, dtype=np.float32)
         filter_state = np.zeros(self.lpc_order, dtype=np.float64)
+        continuity = _ExcitationContinuity()
+        previous_coeffs = None
+        previous_tail = None
         for idx, state in enumerate(sequence):
-            if fidelity >= 1.0:
-                excitation = self._get_training_residual_for_state(
-                    state, rng=rng, n_samples=self.hop_size
-                )
-            elif fidelity <= 0.0:
-                if excitation_type == "Karplus-Strong":
-                    excitation = self._karplus_strong_excitation(state, self.hop_size, rng=rng)
-                else:
-                    excitation = self._wavelet_excitation(state, self.hop_size, rng=rng)
-            else:
-                residual = self._get_training_residual_for_state(
-                    state, rng=rng, n_samples=self.hop_size
-                )
-                if excitation_type == "Karplus-Strong":
-                    synthetic = self._karplus_strong_excitation(state, self.hop_size, rng=rng)
-                else:
-                    synthetic = self._wavelet_excitation(state, self.hop_size, rng=rng)
-                excitation = fidelity * residual + (1.0 - fidelity) * synthetic
-
-            frame_audio, filter_state = self._lpc_synthesis_filter(
-                excitation, state_means[state], zi=filter_state
+            excitation = np.asarray(
+                self._excitation_block(
+                    state, excitation_type, fidelity, rng, continuity
+                ),
+                dtype=np.float64,
             )
+            if overlap > 1 and previous_tail is not None:
+                excitation[:overlap] = (
+                    previous_tail * fade_out + excitation[:overlap] * fade_in
+                )
+            if overlap > 1:
+                previous_tail = excitation[-overlap:].copy()
+
+            coeffs = state_means[state]
+            if (
+                interpolate
+                and previous_coeffs is not None
+                and not np.array_equal(previous_coeffs, coeffs)
+            ):
+                frame_audio, filter_state = self._lpc_synthesis_interpolated(
+                    excitation, previous_coeffs, coeffs, filter_state
+                )
+            else:
+                frame_audio, filter_state = self._lpc_synthesis_filter(
+                    excitation, coeffs, zi=filter_state
+                )
+            previous_coeffs = coeffs
             start = idx * self.hop_size
             audio[start : start + self.hop_size] = frame_audio[: self.hop_size]
 
@@ -3161,8 +3811,54 @@ class SpectralStateGuidedSynthesis:
             audio = np.pad(audio, (0, target_output_samples - len(audio)))
         else:
             audio = audio[:target_output_samples]
-        audio = self._apply_gain_floor(audio, minimum_peak=0.75, target_peak=0.9)
+        audio = self._apply_output_gain(audio, gain_policy)
         return np.asarray(audio, dtype=np.float32)
+
+    def resynthesize(self, audio_signal, sample_rate=None):
+        """Aligned LPC analysis/resynthesis: a true reconstruction of the input.
+
+        Unlike ``fidelity=1`` generation, which selects stored residuals by HMM
+        state and can therefore reuse training material in a new order, this
+        path analyzes the supplied audio frame by frame and resynthesizes it
+        from its own residual with overlap-add. The result has the same length
+        as the input and, for a stable filter bank, matches it to numerical
+        precision. No trained HMM parameters are required.
+        """
+        rate = self._coerce_sample_rate(
+            sample_rate if sample_rate is not None else (self.sample_rate or 16000)
+        )
+        audio = self._prepare_audio(audio_signal, rate, rate).astype(np.float64)
+        n_samples = audio.size
+        frame_size = self.frame_size
+        hop = max(1, frame_size // 4)
+        pre = frame_size - hop
+        post = frame_size - hop
+        total = n_samples + pre + post
+        remainder = (total - frame_size) % hop
+        if remainder:
+            post += hop - remainder
+        padded = np.pad(audio, (pre, post), mode="constant")
+        n_frames = (padded.size - frame_size) // hop + 1
+        window = np.hanning(frame_size)
+        output = np.zeros(padded.size, dtype=np.float64)
+        window_sum = np.zeros(padded.size, dtype=np.float64)
+        for index in range(n_frames):
+            start = index * hop
+            windowed = padded[start : start + frame_size] * window
+            coeffs = self._compute_lpc(windowed).astype(np.float64)
+            residual = signal.lfilter(coeffs, [1.0], windowed)
+            stable = self._stabilize_lpc(coeffs[1:]).astype(np.float64)
+            synthesized = signal.lfilter(
+                [1.0], np.concatenate(([1.0], stable)), residual
+            )
+            if not np.all(np.isfinite(synthesized)):
+                synthesized = np.zeros(frame_size, dtype=np.float64)
+            output[start : start + frame_size] += synthesized * window
+            window_sum[start : start + frame_size] += window * window
+        valid = window_sum > 1e-6
+        output[valid] /= window_sum[valid]
+        output[~valid] = 0.0
+        return output[pre : pre + n_samples].astype(np.float32)
 
     @staticmethod
     def _atomic_write(filepath, writer):
@@ -3709,6 +4405,8 @@ class SpectralStateGuidedSynthesis:
         Path inputs are decoded with soundfile and resampled to ``sample_rate``.
         Array inputs are assumed to already use that rate. Mono and samples-by-
         channels arrays are accepted; all features remain in chronological order.
+        Each recording is analyzed in bounded batches so peak memory stays close
+        to the size of the retained artifacts.
         """
         sample_rate = self._coerce_sample_rate(sample_rate)
         audio_files = list(audio_files)
@@ -3720,11 +4418,9 @@ class SpectralStateGuidedSynthesis:
         all_residuals = []
         all_perceptual = []
         all_flux = []
+        all_metadata = []
         sequence_starts = []
         total_frames = 0
-        mel_filters = self._mel_filter_bank(sample_rate, self.frame_size)
-        erb_filters = self._erb_filter_bank(sample_rate, self.frame_size)
-        window = np.hanning(self.frame_size).astype(np.float32)
 
         for idx, audio_input in enumerate(audio_files):
             if isinstance(audio_input, (str, Path)):
@@ -3739,38 +4435,36 @@ class SpectralStateGuidedSynthesis:
                 audio = self._prepare_audio(audio_input, sample_rate, sample_rate)
                 description = f"input {idx + 1}"
 
-            frames = self._frame_signal(audio)
-            processed, coeffs, residuals, perceptual, flux = self._process_frame_batch(
-                frames, mel_filters, erb_filters, window
+            processed, coeffs, residuals, perceptual, flux, metadata = self._analyze_audio_stream(
+                audio, sample_rate
             )
             if coeffs.size == 0:
                 logger.warning("Skipping silent audio %s", description)
                 continue
             sequence_starts.append(total_frames)
             total_frames += len(coeffs)
-            all_frames.append(processed)
+            if processed is not None:
+                all_frames.append(processed)
             all_lpc.append(coeffs)
             all_residuals.append(residuals)
             all_perceptual.append(perceptual)
             all_flux.append(flux)
+            all_metadata.append(metadata)
             logger.info("Processed %s: %d frames", description, len(coeffs))
 
-        if not all_frames:
+        if not all_lpc:
             raise ValueError("No valid frames extracted from any audio input")
 
-        self.training_frames = np.concatenate(all_frames, axis=0)
+        self.training_frames = (
+            np.concatenate(all_frames, axis=0) if self.retain_training_frames else None
+        )
         self.lpc_coefficients = np.concatenate(all_lpc, axis=0)
         self.residual_signals = np.concatenate(all_residuals, axis=0)
         self.perceptual_features = np.concatenate(all_perceptual, axis=0)
         self.spectral_flux = np.concatenate(all_flux, axis=0).astype(np.float32, copy=False)
         self.sample_rate = sample_rate
         self.sequence_starts = np.asarray(sequence_starts, dtype=np.int64)
-
-        self._compute_frame_metadata(sample_rate)
-        if self.spectral_flux.size:
-            metadata = self.frame_metadata
-            metadata["spectral_flux"] = self.spectral_flux
-            self.frame_metadata = metadata
+        self.frame_metadata = self._concat_frame_metadata(all_metadata)
 
         self._reset_caches()
         self._compute_and_cache_cholesky_factors()
@@ -3898,43 +4592,34 @@ class SpectralStateGuidedSynthesis:
             memory_limit=memory_limit,
             memory_blend=memory_blend,
             rng=rng,
+            frame_metadata=frame_metadata,
         )
 
         self.sample_rate = analysis_rate
-        self._compute_frame_metadata(self.sample_rate)
-        if self.spectral_flux is not None and self.spectral_flux.size:
-            metadata = self.frame_metadata
-            metadata["spectral_flux"] = self.spectral_flux
-            self.frame_metadata = metadata
+        if self.training_frames is not None and self.training_frames.size:
+            self._compute_frame_metadata(self.sample_rate)
 
         self._reset_caches()
         self._compute_and_cache_cholesky_factors()
 
         observations = lpc_coeffs.astype(np.float64, copy=False)
         adaptation_starts = np.array([0], dtype=np.int64)
-        gamma, xi, log_likelihood = self._expectation_step(
-            observations, sequence_starts=adaptation_starts
-        )
+        statistics = self._em_statistics(observations, sequence_starts=adaptation_starts)
+        log_likelihood = statistics.log_likelihood
 
         for _ in range(int(n_adaptation_iterations)):
-            self._maximization_step(
-                observations, gamma, xi, sequence_starts=adaptation_starts
-            )
-            gamma, xi, log_likelihood = self._expectation_step(
-                observations, sequence_starts=adaptation_starts
-            )
+            self._maximization_step_from_statistics(statistics)
+            statistics = self._em_statistics(observations, sequence_starts=adaptation_starts)
+            log_likelihood = statistics.log_likelihood
 
         self._update_adaptive_statistics(
-            observations,
-            gamma,
-            xi,
+            statistics,
             adaptation_rate=adaptation_rate,
             stability_bias=stability_bias,
-            sequence_starts=adaptation_starts,
         )
         self._apply_adaptive_statistics(stability_bias=stability_bias)
 
-        occupancy = gamma.mean(axis=0)
+        occupancy = statistics.state_counts / max(float(statistics.total_frames), 1.0)
         occupancy /= occupancy.sum() + 1e-12
         entropy = float(-np.sum(occupancy * np.log(occupancy + 1e-12)))
 
@@ -3972,6 +4657,9 @@ class SpectralStateGuidedSynthesis:
         temperature=1.0,
         rng=None,
         seed=None,
+        decode_objective=None,
+        gain_policy=None,
+        boundary_mode=None,
     ):
         """
         Generate new audio
@@ -3979,14 +4667,22 @@ class SpectralStateGuidedSynthesis:
         Args:
             duration_seconds: Duration of generated audio
             sample_rate: Output sample rate
-            fidelity: Reconstruction fidelity (0.0-1.0)
-                     0.0 = fully synthetic/novel generation
-                     1.0 = high fidelity reconstruction of training audio
+            fidelity: Training-residual reuse (0.0-1.0)
+                     0.0 = fully synthetic excitation
+                     1.0 = excitation taken from stored training residuals
                      0.5 = balanced mix showing variance
-            excitation_type: Type of excitation ('Karplus-Strong' or 'Wavelet')
+                     Values above 0 can reproduce training material because
+                     residuals are selected by state, not by frame alignment.
+                     They are not a reconstruction of a specific recording;
+                     use :meth:`resynthesize` for aligned reconstruction.
+            excitation_type: Type of excitation ('Karplus-Strong', 'Wavelet' or
+                     'State-Conditioned')
             state_sequence: Optional precomputed state sequence
             method: Sequence decoding method ('viterbi' or 'stochastic'/'markov')
             temperature: Temperature for stochastic sequence sampling
+            decode_objective: Optional override of the model's decode objective
+            gain_policy: Optional override of the model's output gain policy
+            boundary_mode: Optional override of the model's boundary mode
 
         Args:
             rng: Optional NumPy random generator for deterministic excitation.
@@ -4008,6 +4704,9 @@ class SpectralStateGuidedSynthesis:
             temperature=temperature,
             rng=rng,
             seed=seed,
+            decode_objective=decode_objective,
+            gain_policy=gain_policy,
+            boundary_mode=boundary_mode,
         )
 
 

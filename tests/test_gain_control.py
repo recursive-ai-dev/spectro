@@ -17,7 +17,9 @@ def test_gain_floor_raises_quiet_audio():
 
 
 def test_synthesis_applies_gain_floor(monkeypatch):
-    model = SpectralStateGuidedSynthesis(n_states=1, lpc_order=4, frame_size=16, hop_size=4)
+    model = SpectralStateGuidedSynthesis(
+        n_states=1, lpc_order=4, frame_size=16, hop_size=4, gain_policy="legacy"
+    )
     model.transition_matrix = np.array([[1.0]], dtype=np.float64)
     model.initial_probabilities = np.array([1.0], dtype=np.float64)
     model.state_means = np.zeros((1, model.lpc_order), dtype=np.float64)
