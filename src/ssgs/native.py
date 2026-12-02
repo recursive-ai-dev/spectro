@@ -68,7 +68,17 @@ if _lib is not None:
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
     ]
-    for _kernel in ("ssgs_lpc_levinson", "ssgs_gaussian_logprobs", "ssgs_forward_backward", "ssgs_decode"):
+    _lib.ssgs_decode_weighted.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    _lib.ssgs_fb_statistics.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    for _kernel in (
+        "ssgs_lpc_levinson", "ssgs_gaussian_logprobs", "ssgs_forward_backward",
+        "ssgs_fb_statistics", "ssgs_decode", "ssgs_decode_weighted",
+    ):
         getattr(_lib, _kernel).restype = None
 
 
@@ -165,7 +175,46 @@ def forward_backward(log_emissions, log_init, log_trans):
     return gamma, xi, loglik.value
 
 
-def decode_sequence(transition_cost, smoothness, initial_cost, smoothness_weight, n_frames):
+def forward_backward_statistics(log_emissions, log_init, log_trans):
+    """Native forward/backward returning summed transition posteriors.
+
+    Returns ``(gamma, transition_counts, log_likelihood)`` with
+    ``transition_counts[i, j] = sum_t xi[t, i, j]``.
+    """
+    emit = _array(log_emissions, "log_emissions", log_probabilities=True)
+    init = _array(log_init, "log_init", log_probabilities=True)
+    trans = _array(log_trans, "log_trans", log_probabilities=True)
+    if emit.ndim != 2 or min(emit.shape) <= 0:
+        raise ValueError("log_emissions must have shape (T, S) with T,S > 0")
+    T, S = emit.shape
+    if init.shape != (S,) or trans.shape != (S, S):
+        raise ValueError("log_init/log_trans shapes do not match log_emissions")
+    _check_product("forward/backward output", T, S, S)
+    if np.all(np.isneginf(init)) or np.any(np.all(np.isneginf(trans), axis=1)):
+        raise ValueError("initial and transition probabilities must permit a valid path")
+    lib = _require_lib()
+    gamma = np.full((T, S), np.nan, dtype=np.float64)
+    counts = np.full((S, S), np.nan, dtype=np.float64)
+    loglik = ctypes.c_double(float("nan"))
+    lib.ssgs_fb_statistics(
+        _ptr(emit), _ptr(init), _ptr(trans), T, S,
+        gamma.ctypes.data_as(ctypes.c_void_p),
+        counts.ctypes.data_as(ctypes.c_void_p),
+        ctypes.byref(loglik),
+    )
+    if not np.isfinite(loglik.value) or not np.all(np.isfinite(gamma)) or not np.all(np.isfinite(counts)):
+        raise FloatingPointError("HMM sequence has zero or non-finite likelihood")
+    return gamma, counts, loglik.value
+
+
+def decode_sequence(
+    transition_cost,
+    smoothness,
+    initial_cost,
+    smoothness_weight,
+    n_frames,
+    objective="smoothness_first",
+):
     n_frames = _positive_int(n_frames, "n_frames")
     trans = _array(transition_cost, "transition_cost")
     smooth = _array(smoothness, "smoothness")
@@ -177,13 +226,21 @@ def decode_sequence(transition_cost, smoothness, initial_cost, smoothness_weight
         raise ValueError("smoothness/initial_cost shapes do not match transition_cost")
     if isinstance(smoothness_weight, (bool, np.bool_)) or not isinstance(smoothness_weight, (int, float, np.integer, np.floating)) or not np.isfinite(smoothness_weight) or smoothness_weight < 0:
         raise ValueError("smoothness_weight must be finite and non-negative")
+    if objective not in ("smoothness_first", "weighted"):
+        raise ValueError("objective must be 'smoothness_first' or 'weighted'")
     _check_product("decoder workspace", n_frames, S)
     lib = _require_lib()
     path = np.full(n_frames, -1, dtype=np.int32)
-    lib.ssgs_decode(
-        _ptr(trans), _ptr(smooth), _ptr(init), float(smoothness_weight), S, int(n_frames),
-        path.ctypes.data_as(ctypes.c_void_p),
-    )
+    if objective == "weighted":
+        lib.ssgs_decode_weighted(
+            _ptr(trans), _ptr(init), S, int(n_frames),
+            path.ctypes.data_as(ctypes.c_void_p),
+        )
+    else:
+        lib.ssgs_decode(
+            _ptr(trans), _ptr(smooth), _ptr(init), float(smoothness_weight), S, int(n_frames),
+            path.ctypes.data_as(ctypes.c_void_p),
+        )
     if np.any(path < 0) or np.any(path >= S):
         raise RuntimeError("native decoder failed to produce a valid state path")
     return path.tolist()

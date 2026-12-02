@@ -230,15 +230,97 @@ def forward_backward(log_emissions, log_init, log_trans):
 
 
 # ---------------------------------------------------------------------------
-# Smoothness-first (lexicographic) Viterbi decode
+# Forward-backward with accumulated transition statistics
 # ---------------------------------------------------------------------------
-def decode_sequence(transition_cost, smoothness, initial_cost, smoothness_weight, n_frames):
-    """Smoothness-first lexicographic decode.
+def forward_backward_statistics(log_emissions, log_init, log_trans, chunk_frames=1024):
+    """Forward/backward that sums transition posteriors instead of storing them.
+
+    Returns ``(gamma, transition_counts, log_likelihood)`` where
+    ``transition_counts[i, j] = sum_t xi[t, i, j]``.  The posteriors match
+    :func:`forward_backward`; only the memory profile differs (O(T*S) plus a
+    bounded chunk instead of O(T*S*S)).
+    """
+    from scipy.special import logsumexp  # noqa: WPS433 - SciPy is optional elsewhere
+
+    log_emissions = np.asarray(log_emissions, dtype=np.float64)
+    log_init = np.asarray(log_init, dtype=np.float64)
+    log_trans = np.asarray(log_trans, dtype=np.float64)
+    if log_emissions.ndim != 2 or log_emissions.shape[0] == 0 or log_emissions.shape[1] == 0:
+        raise ValueError("log_emissions must have shape (T, S) with T,S > 0")
+    T, S = log_emissions.shape
+    if log_init.shape != (S,) or log_trans.shape != (S, S):
+        raise ValueError("log_init/log_trans shapes do not match log_emissions")
+    if any(np.any(np.isnan(array)) or np.any(np.isposinf(array)) for array in (log_emissions, log_init, log_trans)):
+        raise ValueError("log probabilities may contain -inf but not NaN or +inf")
+    if np.all(np.isneginf(log_init)) or np.any(np.all(np.isneginf(log_trans), axis=1)):
+        raise ValueError("initial and transition probabilities must permit a valid path")
+    if isinstance(chunk_frames, (bool, np.bool_)) or not isinstance(chunk_frames, (int, np.integer)) or chunk_frames <= 0:
+        raise ValueError("chunk_frames must be a positive integer")
+
+    alpha = np.empty((T, S), dtype=np.float64)
+    alpha[0] = log_init + log_emissions[0]
+    for t in range(1, T):
+        alpha[t] = logsumexp(alpha[t - 1][:, None] + log_trans, axis=0)
+        alpha[t] += log_emissions[t]
+
+    log_likelihood = float(logsumexp(alpha[-1]))
+    if not np.isfinite(log_likelihood):
+        raise FloatingPointError("HMM sequence has zero or non-finite likelihood")
+    beta = np.zeros((T, S), dtype=np.float64)
+    for t in range(T - 2, -1, -1):
+        temp = log_trans + log_emissions[t + 1] + beta[t + 1]
+        beta[t] = logsumexp(temp, axis=1)
+
+    gamma = np.empty((T, S), dtype=np.float64)
+    transition_counts = np.zeros((S, S), dtype=np.float64)
+    for start in range(0, T, int(chunk_frames)):
+        end = min(start + int(chunk_frames), T)
+        log_gamma = alpha[start:end] + beta[start:end]
+        log_gamma -= logsumexp(log_gamma, axis=1, keepdims=True)
+        gamma[start:end] = np.exp(log_gamma)
+        # Transition posteriors for t in [start, end); t + 1 must stay in range.
+        stop = min(end, T - 1)
+        if stop > start:
+            log_xi = (
+                alpha[start:stop, :, None]
+                + log_trans[None, :, :]
+                + log_emissions[start + 1 : stop + 1, None, :]
+                + beta[start + 1 : stop + 1, None, :]
+            )
+            log_xi -= logsumexp(log_xi.reshape(stop - start, -1), axis=1)[:, None, None]
+            transition_counts += np.exp(log_xi).sum(axis=0)
+    return gamma, transition_counts, log_likelihood
+
+
+# ---------------------------------------------------------------------------
+# State-sequence decoding
+# ---------------------------------------------------------------------------
+DECODE_OBJECTIVES = ("smoothness_first", "weighted")
+
+
+def decode_sequence(
+    transition_cost,
+    smoothness,
+    initial_cost,
+    smoothness_weight,
+    n_frames,
+    objective="smoothness_first",
+):
+    """Decode a state path under one of the supported objectives.
 
     ``transition_cost`` already includes the psychoacoustic term and
-    ``smoothness_weight * smoothness`` (mirrors ``ssgs._transition_cost_matrix``),
-    so we recover the base transition cost before applying the lexicographic
-    ordering, exactly like the corrected ``ssgs._decode_state_sequence``.
+    ``smoothness_weight * smoothness`` (mirrors ``ssgs._transition_cost_matrix``).
+
+    Objectives
+    ----------
+    ``"smoothness_first"``
+        Legacy lexicographic decode: minimize the summed smoothness cost
+        first and break ties with the weighted total cost.  Because
+        self-transitions cost zero smoothness this collapses to a constant
+        path whenever ``smoothness_weight > 0``.
+    ``"weighted"``
+        Minimize ``initial_cost + sum(transition_cost)``; the smoothness
+        term participates with its configured weight.
 
     Returns a list of ``n_frames`` state indices.
     """
@@ -256,7 +338,10 @@ def decode_sequence(transition_cost, smoothness, initial_cost, smoothness_weight
         raise ValueError("smoothness_weight must be finite and non-negative")
     if not all(np.all(np.isfinite(array)) for array in (transition_cost, smoothness, initial_cost)):
         raise ValueError("decode costs must be finite")
-    if smoothness_weight <= 0.0:
+    if objective not in DECODE_OBJECTIVES:
+        raise ValueError(f"objective must be one of {DECODE_OBJECTIVES}")
+
+    if objective == "weighted" or smoothness_weight <= 0.0:
         dp = np.empty((n_frames, S), dtype=np.float64)
         back = np.zeros((n_frames, S), dtype=np.int32)
         dp[0] = initial_cost
@@ -327,6 +412,19 @@ inside the hot loop):
                    double weight, int S, int n_frames,
                    int* path);                           // n_frames
 
+  void ssgs_decode_weighted(const double* transition_cost, // S*S (includes smoothness)
+                            const double* initial_cost,    // S
+                            int S, int n_frames,
+                            int* path);                    // n_frames
+
+  void ssgs_fb_statistics(const double* log_emit,   // T*S
+                          const double* log_init,   // S
+                          const double* log_trans,  // S*S
+                          int T, int S,
+                          double* gamma,            // T*S
+                          double* trans_counts,     // S*S (sum over t of xi)
+                          double* loglik);          // scalar
+
 All functions are pure and reentrant. The Python wrapper (`ssgs_core` or a
 thin Cython/numba shim) passes NumPy arrays with ``copy=False``. The reference
 implementations above are the correctness oracle for the compiled versions.
@@ -366,7 +464,9 @@ def _self_test():
     sm = m._spectral_smoothness_matrix()
     init = -np.log(m.initial_probabilities + 1e-12)
     ref_path = m._decode_state_sequence_cached(20)
-    core_path = decode_sequence(tc, sm, init, m.smoothness_weight, 20)
+    core_path = decode_sequence(
+        tc, sm, init, m.smoothness_weight, 20, objective=m.decode_objective
+    )
     assert ref_path == core_path, "Decode mismatch"
     print("  [ok] Smoothness decode matches ssgs (cached)")
 

@@ -47,7 +47,9 @@ def _assert_native_integration():
     tc = m._transition_cost_matrix()
     sm = m._spectral_smoothness_matrix()
     init = -np.log(m.initial_probabilities + 1e-12)
-    core_path = decode_sequence(tc, sm, init, m.smoothness_weight, 20)
+    core_path = decode_sequence(
+        tc, sm, init, m.smoothness_weight, 20, objective=m.decode_objective
+    )
     native_path = m._decode_state_sequence_cached(20)
     assert core_path == native_path, "Decode regression"
 
