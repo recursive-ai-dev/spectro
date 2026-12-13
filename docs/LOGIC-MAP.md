@@ -1,3 +1,63 @@
+# LOGIC-MAP — 2.0.1 Production Review
+
+The anchor is `src/ssgs/model.py`; `src/ssgs/workflows.py` owns the shared CLI
+and desktop file workflows, and `src/ssgs/native.py` is the optional ctypes
+boundary. The three highest-risk chains were revisited against direct tests.
+
+## 1. Audio → frames → features → HMM
+
+- `train` accepts a single `os.PathLike`, a list of numeric samples, or an
+  iterable of inputs. File and array paths share `_prepare_audio` and
+  `_analyze_audio_stream`; audio arrays use samples-by-channels layout.
+- `_iter_frame_chunks` computes frame starts without padding an entire
+  recording. Only the final chunk is copied for a short tail. The spectral
+  flux reference is carried across batches.
+- `_mel_filter_bank` and `_erb_filter_bank` map frequencies using
+  `n_fft * hz / sample_rate`, including when a custom `fmax` is below Nyquist.
+- `_apply_residual_augmentation` maps surviving frame indices back to the
+  original independent recordings. Quiet variants cannot invent boundaries.
+- `initialize_hmm_parameters` resets prior adaptation when explicitly
+  reinitializing, and HMM EM uses only within-recording transitions.
+
+## 2. Adaptation → sufficient statistics → global parameters
+
+- `_extract_features_for_adaptation` resamples new inputs to the model's
+  analysis rate. Each call treats the new recording as a single independent
+  sequence.
+- The first positive-rate call bootstraps persistent statistics from the old
+  corpus before merging new frames. Successive calls blend old/new sufficient
+  statistics as `(1 - rate) * old + rate * new`.
+- Optional local EM iterations use copied model parameters and never overwrite
+  global parameters directly. `adaptation_rate=0` leaves the HMM unchanged;
+  it may still refresh bounded frame memory. The global update applies the EMA
+  and stability prior; states with no observations keep their last means and
+  covariances.
+- `_merge_training_memory` samples old/new slots without fabricating temporal
+  transitions, reallocates unused slots, and retains only aligned optional
+  artifacts and shared metadata.
+
+## 3. Model state → persistence → generation
+
+- `export_model` and `save_checkpoint` validate optional artifacts before
+  publishing. They preserve runtime settings and compact state excitation/gain
+  summaries even when training artifacts are omitted. `-1` denotes unknown
+  corpus RMS and is distinct from a true zero level.
+- Both loaders validate metadata, shapes, finite/nonnegative statistics, and
+  aligned artifacts. They accept old v1 files without new optional settings,
+  falling back to historical defaults. The NPZ writer uses an open file handle
+  so NumPy does not append an extra lowercase suffix to uppercase paths.
+- `synthesize_audio` uses persisted excitation/gain summaries for compact
+  models; positive fidelity still requires stored residuals. `resynthesize`
+  uses the supplied input rather than stored training data.
+- Native forward/backward statistics allocate `T*S` posterior slots plus an
+  `S*S` transition-count matrix; they do not need the `T*S*S` index bound of
+  the explicit-xi kernel. An incompatible native library falls back to NumPy.
+
+See `tests/test_polishing.py` and [the test guide](TESTING.md) for direct
+regressions. Release and dependency notes are in [CHANGELOG.md](../CHANGELOG.md).
+
+---
+
 # LOGIC-MAP — SSGS Adaptive Persistence Update
 
 ## Purpose

@@ -10,7 +10,7 @@ Build an installable package from this checkout:
 
 ```bash
 make deb
-sudo apt install ./dist/spectro_2.0.0-1_amd64.deb
+sudo apt install ./dist/spectro_2.0.1-1_amd64.deb
 ```
 
 The build requires Python 3.9+, a C compiler, and `dpkg-dev`; it downloads no
@@ -321,9 +321,11 @@ The model uses regularized positive-definite state covariances, smoothed transit
 probabilities, continuous LPC filter state during synthesis, and output resampling
 with exact requested sample counts. NPZ exports and safetensors checkpoints are
 written atomically; loading validates tensor shapes, values, and aligned optional
-training artifacts. Set `include_training_artifacts=True` when exporting if you
-need cached frames, residuals, and original sequence boundaries for analysis or
-retraining. The optional native backend remains interchangeable with the NumPy
+training artifacts. Both formats retain runtime settings and compact per-state
+excitation/gain statistics, even when training artifacts are omitted. Set
+`include_training_artifacts=True` when exporting if you need cached frames,
+residuals, and original sequence boundaries for analysis, retraining, or positive
+fidelity. The optional native backend remains interchangeable with the NumPy
 reference path.
 
 Run the complete regression suite with:
@@ -340,7 +342,12 @@ SSGS can adapt to new audio using persistent statistics:
 ssgs.adapt_to_audio(new_audio, sample_rate=16000, adaptation_rate=0.5, memory_blend=0.3)
 ```
 
-Adaptation can be exported through `.npz` or `.safetensors` artifacts and reloaded later.
+Adaptation bootstraps statistics from the pre-adaptation corpus, blends new
+observations at `adaptation_rate`, and keeps local EM iterations from overwriting
+the global model directly. A zero rate leaves model parameters unchanged;
+`memory_blend` controls how much old versus new frame data is retained for
+subsequent analysis. Adaptive statistics can be exported through `.npz` or
+`.safetensors` and reloaded later.
 
 ## Feature Indexing & Retrieval
 
@@ -349,14 +356,16 @@ Use built-in nearest-neighbor search over frame features for exploration and ana
 ```python
 index = ssgs.build_feature_index(feature_space="lpc", normalize=True)
 result = ssgs.query_similar_frames(frame_idx=42, k=8, feature_space="lpc")
-vector_result = ssgs.search_by_feature_vector(
-    vector=index.tree.data[0],
+vector_result = ssgs.query_frames_by_features(
+    vector=ssgs.lpc_coefficients[0],
     k=5,
     feature_space="lpc",
 )
 ```
 
 The returned `FrameQueryResult` includes indices, optional distances, and frame metadata.
+`search_by_feature_vector` remains available as a compatibility alias. Pass raw feature
+values; when normalization is enabled the index normalizes them for you.
 
 ## Performance: Native Compiled Backend
 
@@ -419,10 +428,20 @@ python tests/test_regression_guard.py   # native load + core/pipeline equivalenc
 numpy>=1.21.0
 scipy>=1.7.0
 matplotlib>=3.4.0
+pillow>=11.3.0; python_version < "3.10"
+pillow>=12.3.0; python_version == "3.10"
+pillow>=13.0.0; python_version >= "3.11"
 soundfile>=0.10.0
 PyWavelets>=1.1.0
 safetensors>=0.4.0
 ```
+
+Python 3.9 and 3.10 remain supported for compatibility; their latest compatible
+Pillow releases (11.3.0 and 12.3.0) have published advisories with no fix on
+those Python versions. Pillow 13 requires Python 3.11+; prefer it for security updates;
+`pip-audit` and the lockfile should be checked for your interpreter. The
+application does not decode untrusted image files itself; Pillow is required by
+the Matplotlib desktop plots.
 
 Optional: `gcc` and `make` to build the native backend (`libssgs_native.so`).
 If unavailable, SSGS falls back to the SciPy/NumPy paths automatically.

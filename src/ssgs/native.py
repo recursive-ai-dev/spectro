@@ -55,31 +55,34 @@ def _ptr(arr):
 
 if _lib is not None:
     # --- signatures ---
-    _lib.ssgs_lpc_levinson.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-    _lib.ssgs_gaussian_logprobs.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
-    ]
-    _lib.ssgs_forward_backward.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-    ]
-    _lib.ssgs_decode.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
-    ]
-    _lib.ssgs_decode_weighted.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
-    ]
-    _lib.ssgs_fb_statistics.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-    ]
-    for _kernel in (
-        "ssgs_lpc_levinson", "ssgs_gaussian_logprobs", "ssgs_forward_backward",
-        "ssgs_fb_statistics", "ssgs_decode", "ssgs_decode_weighted",
-    ):
-        getattr(_lib, _kernel).restype = None
+    try:
+        _lib.ssgs_lpc_levinson.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        _lib.ssgs_gaussian_logprobs.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        _lib.ssgs_forward_backward.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        _lib.ssgs_decode.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        _lib.ssgs_decode_weighted.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        _lib.ssgs_fb_statistics.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        for _kernel in (
+            "ssgs_lpc_levinson", "ssgs_gaussian_logprobs", "ssgs_forward_backward",
+            "ssgs_fb_statistics", "ssgs_decode", "ssgs_decode_weighted",
+        ):
+            getattr(_lib, _kernel).restype = None
+    except (AttributeError, OSError):  # stale/incompatible .so: use the reference backend
+        _lib = None
 
 
 def _positive_int(value, name):
@@ -189,7 +192,10 @@ def forward_backward_statistics(log_emissions, log_init, log_trans):
     T, S = emit.shape
     if init.shape != (S,) or trans.shape != (S, S):
         raise ValueError("log_init/log_trans shapes do not match log_emissions")
-    _check_product("forward/backward output", T, S, S)
+    # This kernel stores only gamma and one transition-count matrix. Do not
+    # require a T*S*S index as the explicit-xi kernel does.
+    _check_product("forward/backward gamma", T, S)
+    _check_product("forward/backward transition counts", S, S)
     if np.all(np.isneginf(init)) or np.any(np.all(np.isneginf(trans), axis=1)):
         raise ValueError("initial and transition probabilities must permit a valid path")
     lib = _require_lib()

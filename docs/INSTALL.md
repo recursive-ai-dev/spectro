@@ -10,7 +10,7 @@ From the repository directory, install the package built for your machine's
 architecture:
 
 ```bash
-sudo apt install ./dist/spectro_2.0.0-1_amd64.deb
+sudo apt install ./dist/spectro_2.0.1-1_amd64.deb
 ```
 
 `apt` installs dependencies from your enabled repositories. Launch **Spectro**
@@ -27,17 +27,18 @@ spectro inspect my-model.npz --json
 ```
 
 The desktop requires a graphical session. CLI commands work without a display.
-WAV, FLAC, OGG, AIFF and other formats supported by the installed libsndfile can
+WAV, FLAC, OGG/Opus, AIFF and other formats supported by the installed libsndfile can
 be used for training; available codecs vary by distribution. Generated audio is
 written as WAV. Existing outputs require an explicit overwrite option.
 
-The package built in this workspace is **amd64**, built on **Ubuntu 26.04**.
+The example artifacts are **amd64**; the build architecture and minimum libc
+version reflect the machine that produced the package.
 Its control file declares the actual minimum libc version required by the
 compiled kernels. Inspect the package's requirements before using it on another
 release:
 
 ```bash
-dpkg-deb --field dist/spectro_2.0.0-1_amd64.deb Depends Architecture
+dpkg-deb --field dist/spectro_2.0.1-1_amd64.deb Depends Architecture
 ```
 
 Debian 13 and Ubuntu 26.04 provide the named Python dependencies, including
@@ -89,7 +90,7 @@ reproducible.
 ```bash
 python3 scripts/build_deb.py --output-dir ./dist --force
 cd dist
-sha256sum --check spectro_2.0.0-1_amd64.deb.sha256
+sha256sum --check spectro_2.0.1-1_amd64.deb.sha256
 ```
 
 ## Verify without installing
@@ -100,15 +101,15 @@ temporary directory and exercise the installed CLI, native backend, synthetic
 training, model inspection, and WAV output. They do not modify system files.
 
 ```bash
-python3 scripts/check_deb.py dist/spectro_2.0.0-1_amd64.deb
+python3 scripts/check_deb.py dist/spectro_2.0.1-1_amd64.deb
 # Or use a project environment that has the runtime dependencies installed:
-python3 scripts/check_deb.py dist/spectro_2.0.0-1_amd64.deb --python .venv/bin/python
+python3 scripts/check_deb.py dist/spectro_2.0.1-1_amd64.deb --python .venv/bin/python
 # Structural checks only:
-python3 scripts/check_deb.py dist/spectro_2.0.0-1_amd64.deb --skip-runtime
+python3 scripts/check_deb.py dist/spectro_2.0.1-1_amd64.deb --skip-runtime
 ```
 
 The runtime interpreter must provide NumPy, SciPy, Matplotlib, SoundFile,
-PyWavelets, safetensors, and tkinter. `make check-package` uses the interpreter
+PyWavelets, safetensors, Pillow (via Matplotlib), and tkinter. `make check-package` uses the interpreter
 selected by the Makefile's `PYTHON` variable.
 
 ## Develop from source
@@ -125,6 +126,12 @@ If your distribution supplies `python3-venv` separately, install that package
 first. Tkinter is supplied by the distribution's `python3-tk` package. The native
 kernels are optional in source installs; `make` enables them. Debian packages
 always include the compiled kernels.
+
+Python 3.9 and 3.10 are still accepted, but their newest compatible Pillow
+releases (11.3.0 and 12.3.0 respectively) have published advisories with no fix
+on those Python versions. Pillow 13 requires Python 3.11+; prefer it for
+security updates. Use `spectro doctor --json` to inspect installed dependency versions;
+Debian package versions are controlled by the distribution repositories.
 
 Packaging references: [dpkg-deb](https://manpages.debian.org/bookworm/dpkg/dpkg-deb.1.en.html),
 [dpkg-shlibdeps](https://manpages.debian.org/bookworm/dpkg-dev/dpkg-shlibdeps.1.en.html),

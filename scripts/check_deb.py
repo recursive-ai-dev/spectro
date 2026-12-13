@@ -22,7 +22,7 @@ REQUIRED = {
     "usr/lib/spectro/ssgs/libssgs_native.so",
     "usr/share/applications/spectro.desktop",
     "usr/share/icons/hicolor/scalable/apps/spectro.svg",
-    "usr/share/doc/spectro/LICENSE", "usr/share/doc/spectro/copyright",
+    "usr/share/doc/spectro/LICENSE", "usr/share/doc/spectro/copyright", "usr/share/doc/spectro/CHANGELOG.md",
     "usr/share/doc/spectro/INSTALL.md", "usr/share/man/man1/spectro.1.gz",
 }
 
