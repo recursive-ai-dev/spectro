@@ -45,7 +45,10 @@ def supported_audio_extensions() -> set[str]:
         "CAF": {".caf"}, "W64": {".w64"}, "RF64": {".rf64"},
         "MPEG": {".mp3"}, "MP3": {".mp3"},
     }
-    return set().union(*(extensions for name, extensions in mapping.items() if name in formats))
+    extensions = set().union(*(values for name, values in mapping.items() if name in formats))
+    if "OGG" in formats and "OPUS" in sf.available_subtypes("OGG"):
+        extensions.add(".opus")
+    return extensions
 
 
 def discover_audio(inputs, recursive: bool = False) -> list[Path]:
@@ -54,7 +57,7 @@ def discover_audio(inputs, recursive: bool = False) -> list[Path]:
     Explicit invalid inputs fail with their path. Unrelated files in directories
     are ignored. Decoding errors are reported later with the affected filename.
     """
-    if isinstance(inputs, (str, Path)):
+    if isinstance(inputs, (str, os.PathLike)):
         inputs = [inputs]
     supported = supported_audio_extensions()
     discovered = set()
@@ -79,7 +82,7 @@ def discover_audio(inputs, recursive: bool = False) -> list[Path]:
 
 def _output_path(path, *, force: bool, suffixes) -> Path:
     target = Path(path).expanduser().absolute()
-    if target.suffix not in suffixes:
+    if target.suffix.casefold() not in suffixes:
         raise ValueError(f"Output must end in {' or '.join(suffixes)}: {target}")
     if target.exists() and (not force or not target.is_file()):
         raise FileExistsError(f"Output already exists: {target}. Choose another path or enable overwrite.")
@@ -106,9 +109,9 @@ def _number(value, name: str, *, minimum=None, maximum=None, positive=False) -> 
 
 def load_model(path) -> SpectralStateGuidedSynthesis:
     path = Path(path).expanduser()
-    if path.suffix == ".safetensors":
+    if path.suffix.casefold() == ".safetensors":
         return SpectralStateGuidedSynthesis.load_checkpoint(path)
-    if path.suffix == ".npz":
+    if path.suffix.casefold() == ".npz":
         return SpectralStateGuidedSynthesis.load_model(path)
     raise ValueError("Model files must end in .npz or .safetensors")
 
@@ -119,7 +122,7 @@ def save_model(model, path, force: bool = False, include_training_artifacts: boo
     descriptor, temporary = tempfile.mkstemp(prefix=f".{target.stem}-", suffix=target.suffix, dir=target.parent)
     os.close(descriptor)
     try:
-        if target.suffix == ".npz":
+        if target.suffix.casefold() == ".npz":
             model.export_model(temporary, include_training_artifacts=include_training_artifacts)
         else:
             model.save_checkpoint(temporary, include_training_artifacts=include_training_artifacts)
@@ -212,8 +215,10 @@ def write_audio(path, audio, sample_rate: int, *, force: bool = False) -> Path:
     target = _output_path(path, force=force, suffixes=(".wav",))
     sample_rate = SpectralStateGuidedSynthesis._coerce_sample_rate(sample_rate)
     samples = np.asarray(audio)
-    if samples.ndim not in (1, 2) or samples.size == 0 or not np.all(np.isfinite(samples)):
-        raise ValueError("Audio must contain finite, non-empty mono or samples-by-channels data")
+    if samples.ndim not in (1, 2) or samples.size == 0 or samples.dtype.kind not in "fiu" or not np.all(np.isfinite(samples)):
+        raise ValueError("Audio must contain finite, non-empty mono or samples-by-channels numeric data")
+    if samples.dtype.kind in "iu":
+        samples = samples.astype(np.float64)
     if np.max(np.abs(samples)) > 1.0:
         raise ValueError("Audio amplitude exceeds the WAV range [-1, 1]")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -248,7 +253,7 @@ def generate_audio(
         raise ValueError("excitation must be 'Karplus-Strong' or 'Wavelet'")
     sample_rate = SpectralStateGuidedSynthesis._coerce_sample_rate(sample_rate)
     _notify(progress, "Loading model…", 0.05, cancel)
-    model = load_model(model_or_path) if isinstance(model_or_path, (str, Path)) else model_or_path
+    model = load_model(model_or_path) if isinstance(model_or_path, (str, os.PathLike)) else model_or_path
     _notify(progress, "Generating audio…", 0.15, cancel)
     samples = model.synthesize_audio(
         duration, sample_rate, method=method, seed=seed, fidelity=fidelity,
@@ -261,7 +266,7 @@ def generate_audio(
 
 
 def model_info(model_or_path) -> dict:
-    model = load_model(model_or_path) if isinstance(model_or_path, (str, Path)) else model_or_path
+    model = load_model(model_or_path) if isinstance(model_or_path, (str, os.PathLike)) else model_or_path
     frames = 0 if model.lpc_coefficients is None else len(model.lpc_coefficients)
     transitions = model.transition_matrix
     summary = {
@@ -308,7 +313,7 @@ def run_demo(output_dir, *, force: bool = False, progress: Progress = None, canc
 
 def doctor_info() -> dict:
     versions = {}
-    for package in ("numpy", "scipy", "soundfile", "PyWavelets", "safetensors", "matplotlib"):
+    for package in ("numpy", "scipy", "soundfile", "PyWavelets", "safetensors", "matplotlib", "Pillow"):
         try:
             versions[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:

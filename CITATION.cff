@@ -15,15 +15,15 @@ abstract: >
   Spectro implements the Spectral State-Guided Synthesis (SSGS) algorithm: a 
   hybrid generative audio system that decouples high-level temporal structure 
   from low-level spectral content using Hidden Markov Models (HMMs), 
-  Linear Predictive Coding (LPC), Karplus–Strong excitation, and A* search. 
+  Linear Predictive Coding (LPC), Karplus–Strong excitation, and dynamic-programming state decoding.
   The model learns spectral states from LPC coefficient clusters, optimizes 
   transitions through EM-based HMM refinement, and synthesizes new audio by 
   decoding optimal state sequences and filtering state-conditioned excitation 
   signals. This architecture enables controllable, interpretable, and 
   data-efficient procedural sound generation.
 
-version: "1.0.0"
-date-released: 2025-01-01
+version: "2.0.1"
+date-released: 2026-12-13
 license: "Apache-2.0"
 
 repository-code: "https://github.com/recursive-ai-dev/spectro"

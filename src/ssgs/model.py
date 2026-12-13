@@ -31,7 +31,7 @@ import numpy as np
 # Configure module logger
 logger = logging.getLogger(__name__)
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 from scipy import signal
 from scipy.cluster import vq
@@ -78,6 +78,10 @@ except Exception:  # pragma: no cover - .so missing or ABI mismatch
 #     # your code here
 
 _ERR_HMM_NOT_INITIALIZED = "HMM parameters are not initialized"
+_ADAPTIVE_TENSORS = (
+    "adaptive_state_frame_counts", "adaptive_transition_counts", "adaptive_mean_accumulator",
+    "adaptive_second_moment", "adaptive_initial_counts", "adaptive_total_frames",
+)
 
 
 @dataclass
@@ -343,8 +347,9 @@ class SpectralStateGuidedSynthesis:
         if random_state is not None and (
             isinstance(random_state, (bool, np.bool_))
             or not isinstance(random_state, (int, np.integer))
+            or random_state < 0
         ):
-            raise ValueError("random_state must be an integer or None")
+            raise ValueError("random_state must be a non-negative integer or None")
         if not isinstance(decode_objective, str) or decode_objective.casefold() not in _DECODE_OBJECTIVES:
             raise ValueError("decode_objective must be 'weighted' or 'smoothness_first'")
         if not isinstance(gain_policy, str) or gain_policy.casefold() not in _GAIN_POLICIES:
@@ -353,6 +358,8 @@ class SpectralStateGuidedSynthesis:
             raise ValueError(f"boundary_mode must be one of {_BOUNDARY_MODES}")
         chunk_frames = positive_int("chunk_frames", chunk_frames)
         em_chunk_frames = positive_int("em_chunk_frames", em_chunk_frames)
+        if not isinstance(auto_n_states, (bool, np.bool_)):
+            raise ValueError("auto_n_states must be a boolean")
         if not isinstance(retain_training_frames, (bool, np.bool_)):
             raise ValueError("retain_training_frames must be a boolean")
 
@@ -609,6 +616,29 @@ class SpectralStateGuidedSynthesis:
             totals = probs.sum(axis=axis, keepdims=True)
         return probs / np.maximum(totals, np.finfo(np.float64).tiny)
 
+    @staticmethod
+    def _metadata_bool(value, name, default=False):
+        if value is None:
+            return default
+        if isinstance(value, (bool, np.bool_)):
+            return bool(value)
+        if isinstance(value, str) and value.casefold() in ("true", "false"):
+            return value.casefold() == "true"
+        if isinstance(value, (int, np.integer)) and value in (0, 1):
+            return bool(value)
+        raise ValueError(f"{name} metadata must be a boolean")
+
+    def _runtime_configuration(self):
+        return {
+            "auto_n_states": bool(self.auto_n_states),
+            "decode_objective": self.decode_objective,
+            "gain_policy": self.gain_policy,
+            "boundary_mode": self.boundary_mode,
+            "chunk_frames": int(self.chunk_frames),
+            "em_chunk_frames": int(self.em_chunk_frames),
+            "retain_training_frames": bool(self.retain_training_frames),
+        }
+
     def _validated_model_parameters(self):
         """Return shape-checked, normalized model arrays without mutating public state."""
         if any(value is None for value in (
@@ -800,23 +830,28 @@ class SpectralStateGuidedSynthesis:
         }
 
     def _iter_frame_chunks(self, audio_signal, chunk_frames):
-        """Yield frame batches without materializing every frame of a recording."""
-        audio_signal = np.asarray(audio_signal, dtype=np.float32)
+        """Yield frame batches, padding only the tail rather than the whole recording."""
+        audio_signal = np.asarray(audio_signal)
+        if audio_signal.ndim != 1 or not audio_signal.size:
+            raise ValueError("audio_signal must be a non-empty 1-D array")
+        if isinstance(chunk_frames, (bool, np.bool_)) or not isinstance(chunk_frames, (int, np.integer)) or chunk_frames <= 0:
+            raise ValueError("chunk_frames must be a positive integer")
         n_samples = audio_signal.size
-        if n_samples < self.frame_size:
-            target_length = self.frame_size
-        else:
-            trailing = (n_samples - self.frame_size) % self.hop_size
-            target_length = n_samples if trailing == 0 else n_samples + self.hop_size - trailing
-        if target_length != n_samples:
-            audio_signal = np.pad(audio_signal, (0, target_length - n_samples), mode="constant")
-        total_frames = (target_length - self.frame_size) // self.hop_size + 1
+        total_frames = 1 + max(0, (n_samples - self.frame_size + self.hop_size - 1) // self.hop_size)
         for start in range(0, total_frames, int(chunk_frames)):
             end = min(start + int(chunk_frames), total_frames)
             first = start * self.hop_size
             last = (end - 1) * self.hop_size + self.frame_size
-            windows = np.lib.stride_tricks.sliding_window_view(audio_signal[first:last], self.frame_size)
-            yield np.ascontiguousarray(windows[:: self.hop_size], dtype=np.float32)
+            if last <= n_samples:
+                windows = np.lib.stride_tricks.sliding_window_view(audio_signal[first:last], self.frame_size)
+                yield np.ascontiguousarray(windows[:: self.hop_size], dtype=np.float32)
+            else:
+                # Copy just the final chunk; preserve full frames and zero-pad
+                # only the missing samples of the last partial frame.
+                tail = np.zeros(last - first, dtype=np.float32)
+                tail[: n_samples - first] = audio_signal[first:]
+                windows = np.lib.stride_tricks.sliding_window_view(tail, self.frame_size)
+                yield np.ascontiguousarray(windows[:: self.hop_size], dtype=np.float32)
 
     def _analyze_audio_stream(self, audio_signal, sample_rate):
         """Analyze a prepared recording in bounded batches.
@@ -1044,6 +1079,13 @@ class SpectralStateGuidedSynthesis:
             feature_space=feature_space,
         )
 
+    def search_by_feature_vector(self, vector, *, k=5, feature_space="lpc", normalize=True, include_metadata=True):
+        """Compatibility alias for :meth:`query_frames_by_features`."""
+        return self.query_frames_by_features(
+            vector, k=k, feature_space=feature_space, normalize=normalize,
+            include_metadata=include_metadata,
+        )
+
     def get_frame_metadata(self, key=None, indices=None):
         """Retrieve frame metadata, optionally filtered by key or by frame indices."""
         if not self.frame_metadata:
@@ -1244,13 +1286,14 @@ class SpectralStateGuidedSynthesis:
         residual = signal.lfilter(lpc_coeffs, [1.0], windowed)
         return lpc_coeffs, residual
 
-    def _mel_filter_bank(self, sample_rate, n_fft, n_mels=32, fmin=20.0, fmax=None):
+    def _mel_filter_bank(self, sample_rate, n_fft, n_mels=32, fmin=None, fmax=None):
         sample_rate = self._coerce_sample_rate(sample_rate)
         if isinstance(n_fft, (bool, np.bool_)) or not isinstance(n_fft, (int, np.integer)) or n_fft <= 1:
             raise ValueError("n_fft must be an integer greater than one")
         if isinstance(n_mels, (bool, np.bool_)) or not isinstance(n_mels, (int, np.integer)) or n_mels <= 0:
             raise ValueError("n_mels must be a positive integer")
         fmax = sample_rate / 2.0 if fmax is None else float(fmax)
+        fmin = min(20.0, fmax / 2.0) if fmin is None else float(fmin)
         if not np.isfinite(fmin) or not np.isfinite(fmax) or fmin < 0 or fmax <= fmin or fmax > sample_rate / 2.0:
             raise ValueError("mel frequency bounds must satisfy 0 <= fmin < fmax <= Nyquist")
 
@@ -1266,7 +1309,7 @@ class SpectralStateGuidedSynthesis:
         mel_max = hz_to_mel(fmax)
         mel_points = np.linspace(mel_min, mel_max, n_mels + 2)
         hz_points = mel_to_hz(mel_points)
-        freq_bins = np.floor((n_fft_bins - 1) * hz_points / fmax).astype(int)
+        freq_bins = np.floor(n_fft * hz_points / sample_rate).astype(int)
         freq_bins = np.clip(freq_bins, 0, n_fft_bins - 1)
 
         filters = np.zeros((n_mels, n_fft_bins), dtype=np.float64)
@@ -1290,13 +1333,14 @@ class SpectralStateGuidedSynthesis:
         filters /= row_sums
         return filters
 
-    def _erb_filter_bank(self, sample_rate, n_fft, n_bands=16, fmin=30.0, fmax=None):
+    def _erb_filter_bank(self, sample_rate, n_fft, n_bands=16, fmin=None, fmax=None):
         sample_rate = self._coerce_sample_rate(sample_rate)
         if isinstance(n_fft, (bool, np.bool_)) or not isinstance(n_fft, (int, np.integer)) or n_fft <= 1:
             raise ValueError("n_fft must be an integer greater than one")
         if isinstance(n_bands, (bool, np.bool_)) or not isinstance(n_bands, (int, np.integer)) or n_bands <= 0:
             raise ValueError("n_bands must be a positive integer")
         fmax = sample_rate / 2.0 if fmax is None else float(fmax)
+        fmin = min(30.0, fmax / 2.0) if fmin is None else float(fmin)
         if not np.isfinite(fmin) or not np.isfinite(fmax) or fmin < 0 or fmax <= fmin or fmax > sample_rate / 2.0:
             raise ValueError("ERB frequency bounds must satisfy 0 <= fmin < fmax <= Nyquist")
 
@@ -1312,7 +1356,7 @@ class SpectralStateGuidedSynthesis:
         erb_max = hz_to_erb(fmax)
         erb_points = np.linspace(erb_min, erb_max, n_bands + 2)
         hz_points = erb_to_hz(erb_points)
-        freq_bins = np.floor((n_fft_bins - 1) * hz_points / fmax).astype(int)
+        freq_bins = np.floor(n_fft * hz_points / sample_rate).astype(int)
         freq_bins = np.clip(freq_bins, 0, n_fft_bins - 1)
 
         filters = np.zeros((n_bands, n_fft_bins), dtype=np.float64)
@@ -1360,6 +1404,7 @@ class SpectralStateGuidedSynthesis:
         window,
         energy_threshold=1e-10,
         flux_state=None,
+        return_indices=False,
     ):
         """Analyze a batch of frames.
 
@@ -1380,9 +1425,10 @@ class SpectralStateGuidedSynthesis:
         residual_list: List[np.ndarray] = []
         retained_frames: List[np.ndarray] = []
         perceptual_vectors: List[np.ndarray] = []
+        retained_indices: List[int] = []
         prev_magnitude: Optional[np.ndarray] = flux_state.get("prev")
 
-        for frame in frames:
+        for frame_index, frame in enumerate(frames):
             if np.dot(frame, frame) < energy_threshold:
                 continue
 
@@ -1398,6 +1444,8 @@ class SpectralStateGuidedSynthesis:
             residual_list.append(residual[: self.hop_size])
             retained_frames.append(frame)
             perceptual_vectors.append(perceptual_vec)
+            if return_indices:
+                retained_indices.append(frame_index)
 
         flux_state["prev"] = prev_magnitude
         if not retained_frames:
@@ -1406,14 +1454,16 @@ class SpectralStateGuidedSynthesis:
             empty_residual = np.empty((0, self.hop_size), dtype=np.float32)
             empty_perceptual = np.empty((0, mel_filters.shape[0] + erb_filters.shape[0] + 1), dtype=np.float32)
             empty_flux = np.empty(0, dtype=np.float32)
-            return empty_frames, empty_lpc, empty_residual, empty_perceptual, empty_flux
+            result = (empty_frames, empty_lpc, empty_residual, empty_perceptual, empty_flux)
+            return (*result, np.empty(0, dtype=np.int64)) if return_indices else result
 
         frames_arr = np.array(retained_frames, dtype=np.float32)
         lpc_arr = np.array(lpc_coeffs_list, dtype=np.float32)
         residual_arr = np.array(residual_list, dtype=np.float32)
         perceptual_arr = np.array(perceptual_vectors, dtype=np.float32)
         flux_arr = perceptual_arr[:, -1] if perceptual_arr.size else np.empty(0, dtype=np.float32)
-        return frames_arr, lpc_arr, residual_arr, perceptual_arr, flux_arr
+        result = (frames_arr, lpc_arr, residual_arr, perceptual_arr, flux_arr)
+        return (*result, np.asarray(retained_indices, dtype=np.int64)) if return_indices else result
     
     def extract_features(self, audio_signal, sample_rate):
         """
@@ -1437,20 +1487,20 @@ class SpectralStateGuidedSynthesis:
             flux_values,
             frame_metadata,
         ) = self._analyze_audio_stream(audio_signal, sample_rate)
+        if lpc_coeffs.size == 0:
+            raise ValueError("No valid frames extracted; check input signal")
 
         self.training_frames = processed_frames
         self.lpc_coefficients = lpc_coeffs
         self.residual_signals = residuals
         self.perceptual_features = perceptual_vectors
-        self.sample_rate = int(sample_rate)
-
-        if self.lpc_coefficients.size == 0:
-            self.frame_metadata = {}
-            raise ValueError("No valid frames extracted; check input signal")
-
         self.spectral_flux = flux_values.astype(np.float32, copy=False)
+        self.sample_rate = int(sample_rate)
         self.sequence_starts = np.array([0], dtype=np.int64)
         self.frame_metadata = frame_metadata
+        self.augmentation_applied = False
+        self._adaptive_stats = None
+        self._persisted_dynamics = None
 
         self._reset_caches()
         self._compute_and_cache_cholesky_factors()
@@ -1483,8 +1533,11 @@ class SpectralStateGuidedSynthesis:
             or self.training_frames.size == 0
             or self.lpc_coefficients is None
             or self.lpc_coefficients.size == 0
+            or len(self.lpc_coefficients) != len(self.training_frames)
+            or self.residual_signals is None
+            or len(self.residual_signals) != len(self.training_frames)
         ):
-            # Without retained frames there is no waveform to stretch or pitch.
+            # Without retained frames and aligned residuals there is no waveform to stretch or pitch.
             if self.lpc_coefficients is not None and self.lpc_coefficients.size:
                 self.augmentation_applied = True
             return
@@ -1500,31 +1553,42 @@ class SpectralStateGuidedSynthesis:
         window = np.hanning(self.frame_size).astype(np.float32)
 
         original_starts = self._normalize_sequence_starts(len(self.training_frames))
+        original_slices = self._sequence_slices(len(self.training_frames), original_starts)
         augmented_frames = [self.training_frames]
         augmented_lpc = [self.lpc_coefficients]
         augmented_residuals = [self.residual_signals]
         augmented_sequence_starts = original_starts.tolist()
+        total_retained = len(self.training_frames)
 
         augmented_perceptual: List[np.ndarray] = []
-        if self.perceptual_features is not None and self.perceptual_features.size:
+        if self.perceptual_features is not None and len(self.perceptual_features) == total_retained:
             augmented_perceptual.append(self.perceptual_features)
 
         augmented_flux: List[np.ndarray] = []
-        if self.spectral_flux is not None and self.spectral_flux.size:
+        if self.spectral_flux is not None and len(self.spectral_flux) == total_retained:
             augmented_flux.append(self.spectral_flux)
 
         def append_augmented(batch):
+            nonlocal total_retained
             (
                 frames_aug,
                 lpc_aug,
                 residual_aug,
                 perceptual_aug,
                 flux_aug,
-            ) = self._process_frame_batch(batch, mel_filters, erb_filters, window)
+                indices,
+            ) = self._process_frame_batch(
+                batch, mel_filters, erb_filters, window, return_indices=True
+            )
             if lpc_aug.size == 0:
                 return
-            offset = sum(len(item) for item in augmented_frames)
-            augmented_sequence_starts.extend((original_starts + offset).tolist())
+            # A quiet original sequence can disappear completely in a variant.
+            # Offset only surviving starts; never invent boundaries for dropped frames.
+            for start, end in original_slices:
+                position = int(np.searchsorted(indices, start))
+                if position < len(indices) and indices[position] < end:
+                    augmented_sequence_starts.append(total_retained + position)
+            total_retained += len(lpc_aug)
             augmented_frames.append(frames_aug)
             augmented_lpc.append(lpc_aug)
             augmented_residuals.append(residual_aug)
@@ -1557,10 +1621,14 @@ class SpectralStateGuidedSynthesis:
         self.residual_signals = np.concatenate(augmented_residuals, axis=0)
         self.sequence_starts = np.asarray(augmented_sequence_starts, dtype=np.int64)
 
-        if augmented_perceptual:
+        if augmented_perceptual and sum(len(part) for part in augmented_perceptual) == total_retained:
             self.perceptual_features = np.concatenate(augmented_perceptual, axis=0)
-        if augmented_flux:
+        else:
+            self.perceptual_features = None
+        if augmented_flux and sum(len(part) for part in augmented_flux) == total_retained:
             self.spectral_flux = np.concatenate(augmented_flux, axis=0)
+        else:
+            self.spectral_flux = None
 
         self._compute_frame_metadata(self.sample_rate)
         if self.spectral_flux is not None and self.spectral_flux.size:
@@ -1873,6 +1941,7 @@ class SpectralStateGuidedSynthesis:
         self.state_covariances = covariances
         self._reset_caches()
         self._caches.training_history.clear()
+        self._adaptive_stats = None
         self._compute_and_cache_cholesky_factors()
         self._transition_cost_matrix()
 
@@ -2059,10 +2128,32 @@ class SpectralStateGuidedSynthesis:
         self.state_covariances = covariances
         self._reset_caches()
 
+    def _validate_adaptive_statistics(self):
+        stats = self._adaptive_stats
+        if stats is None:
+            return
+        expected = (
+            ("state_frame_counts", stats.state_frame_counts, (self.n_states,)),
+            ("transition_counts", stats.transition_counts, (self.n_states, self.n_states)),
+            ("mean_accumulator", stats.mean_accumulator, (self.n_states, self.lpc_order)),
+            ("second_moment_accumulator", stats.second_moment_accumulator,
+             (self.n_states, self.lpc_order, self.lpc_order)),
+            ("initial_counts", stats.initial_counts, (self.n_states,)),
+        )
+        for name, value, shape in expected:
+            array = np.asarray(value)
+            if array.shape != shape or not np.all(np.isfinite(array)):
+                raise ValueError(f"Adaptive statistic {name} has invalid shape or values")
+            if name in ("state_frame_counts", "transition_counts", "initial_counts") and np.any(array < 0):
+                raise ValueError(f"Adaptive statistic {name} must be non-negative")
+        if not np.isfinite(stats.total_frames) or stats.total_frames < 0:
+            raise ValueError("Adaptive total_frames must be finite and non-negative")
+
     def _bootstrap_adaptive_statistics(self):
         if self.lpc_coefficients is None or self.lpc_coefficients.size == 0:
             counts = np.ones(self.n_states, dtype=np.float64)
-            transition_counts = np.ones((self.n_states, self.n_states), dtype=np.float64)
+            transition_counts = np.asarray(self.transition_matrix, dtype=np.float64).copy()
+            transition_counts *= max(self.n_states - 1, 1) / self.n_states
             mean_accumulator = self.state_means.astype(np.float64, copy=False)
             mean_accumulator = mean_accumulator * counts[:, None]
             second_moment = np.zeros(
@@ -2127,6 +2218,7 @@ class SpectralStateGuidedSynthesis:
         # proper Dirichlet prior (toward a uniform distribution) when the parameters are
         # reconstructed in ``_apply_adaptive_statistics``.
         stats.last_adaptation = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        self._validate_adaptive_statistics()
 
     def _apply_adaptive_statistics(self, stability_bias: float = 0.0) -> None:
         stats = self._adaptive_stats
@@ -2153,13 +2245,15 @@ class SpectralStateGuidedSynthesis:
         )
         transition = np.clip(transition, 1e-12, None)
         transition = self._normalize_probabilities(transition, axis=1)
-        means = stats.mean_accumulator / counts[:, None]
-
-        covariances = np.empty((self.n_states, self.lpc_order, self.lpc_order), dtype=np.float64)
+        means = np.asarray(self.state_means, dtype=np.float64).copy()
+        covariances = np.asarray(self.state_covariances, dtype=np.float64).copy()
         for state in range(self.n_states):
+            if stats.state_frame_counts[state] <= 1e-6:
+                continue  # A state absent from new data keeps its last valid estimate.
+            mean = stats.mean_accumulator[state] / counts[state]
             second = stats.second_moment_accumulator[state] / counts[state]
-            mean = means[state]
             cov = second - np.outer(mean, mean)
+            means[state] = mean
             covariances[state] = self._regularize_covariance(cov)
 
         self.initial_probabilities = initial
@@ -2186,23 +2280,36 @@ class SpectralStateGuidedSynthesis:
         retain = self.retain_training_frames
         new_metadata = dict(frame_metadata or {})
 
-        def merge_metadata(old_indices=None, new_indices=None):
+        def combine(old, new, old_count, new_count, old_indices=None, new_indices=None):
+            if old is None or new is None or len(old) != old_count or len(new) != new_count:
+                return None
+            if old_indices is not None:
+                old = old[old_indices]
+            if new_indices is not None:
+                new = new[new_indices]
+            return np.concatenate((old, new), axis=0)
+
+        def merge_metadata(old_count, new_count, old_indices=None, new_indices=None):
             existing_meta = self.frame_metadata or {}
-            if not existing_meta:
-                return new_metadata
-            if not new_metadata:
-                return existing_meta
-            shared = set(existing_meta) & set(new_metadata)
-            merged = {}
-            for key in shared:
-                old_values = np.asarray(existing_meta[key])
-                new_values = np.asarray(new_metadata[key])
-                if old_indices is not None:
-                    old_values = old_values[old_indices]
-                if new_indices is not None:
-                    new_values = new_values[new_indices]
-                merged[key] = np.concatenate([old_values, new_values], axis=0)
-            return merged
+            def selected(metadata, count, indices):
+                if count == 0 or (indices is not None and not len(indices)):
+                    return {}
+                return {
+                    key: (np.asarray(values) if indices is None else np.asarray(values)[indices])
+                    for key, values in metadata.items()
+                    if np.asarray(values).ndim == 1 and len(values) == count
+                }
+
+            # A missing key on either retained side cannot describe all rows.
+            old_kept = old_count if old_indices is None else len(old_indices)
+            new_kept = new_count if new_indices is None else len(new_indices)
+            if old_kept and new_kept:
+                old = selected(existing_meta, old_count, old_indices)
+                new = selected(new_metadata, new_count, new_indices)
+                return {key: np.concatenate((old[key], new[key])) for key in sorted(old.keys() & new.keys())}
+            if old_kept:
+                return selected(existing_meta, old_count, old_indices)
+            return selected(new_metadata, new_count, new_indices)
 
         if self.lpc_coefficients is None or self.lpc_coefficients.size == 0:
             self.training_frames = frames if retain else None
@@ -2225,27 +2332,12 @@ class SpectralStateGuidedSynthesis:
             existing_starts = self._normalize_sequence_starts(total_existing)
 
             if total <= memory_limit:
-                if retain:
-                    self.training_frames = np.concatenate([existing_frames, frames], axis=0)
+                self.training_frames = combine(existing_frames, frames, total_existing, total_new) if retain else None
                 self.lpc_coefficients = np.concatenate([existing_lpc, lpc_coeffs], axis=0)
-                self.residual_signals = np.concatenate([existing_residuals, residuals], axis=0)
-                if (
-                    existing_perceptual is not None
-                    and existing_perceptual.size
-                    and perceptual_vectors is not None
-                    and perceptual_vectors.size
-                ):
-                    self.perceptual_features = np.concatenate(
-                        [existing_perceptual, perceptual_vectors], axis=0
-                    )
-                if (
-                    existing_flux is not None
-                    and existing_flux.size
-                    and flux_values is not None
-                    and flux_values.size
-                ):
-                    self.spectral_flux = np.concatenate([existing_flux, flux_values], axis=0)
-                self.frame_metadata = merge_metadata()
+                self.residual_signals = combine(existing_residuals, residuals, total_existing, total_new)
+                self.perceptual_features = combine(existing_perceptual, perceptual_vectors, total_existing, total_new)
+                self.spectral_flux = combine(existing_flux, flux_values, total_existing, total_new)
+                self.frame_metadata = merge_metadata(total_existing, total_new)
                 self.sequence_starts = np.concatenate(
                     (existing_starts, np.array([total_existing], dtype=np.int64))
                 )
@@ -2257,51 +2349,30 @@ class SpectralStateGuidedSynthesis:
                 target_new = min(target_new, total_new)
                 if target_old + target_new < memory_limit:
                     remainder = memory_limit - (target_old + target_new)
-                    if total_new - target_new >= remainder:
-                        target_new += remainder
-                    else:
-                        target_old = min(total_existing, target_old + remainder)
+                    extra_new = min(remainder, total_new - target_new)
+                    target_new += extra_new
+                    target_old = min(total_existing, target_old + remainder - extra_new)
 
                 old_indices = rng.choice(total_existing, size=target_old, replace=False)
                 new_indices = rng.choice(total_new, size=target_new, replace=False)
 
-                if retain:
-                    merged_frames = np.concatenate([existing_frames[old_indices], frames[new_indices]], axis=0)
-                    self.training_frames = merged_frames
-                merged_lpc = np.concatenate([existing_lpc[old_indices], lpc_coeffs[new_indices]], axis=0)
-                merged_residuals = np.concatenate(
-                    [existing_residuals[old_indices], residuals[new_indices]], axis=0
+                self.training_frames = (
+                    combine(existing_frames, frames, total_existing, total_new, old_indices, new_indices)
+                    if retain else None
                 )
+                merged_lpc = combine(existing_lpc, lpc_coeffs, total_existing, total_new, old_indices, new_indices)
                 self.lpc_coefficients = merged_lpc
-                self.residual_signals = merged_residuals
-                self.frame_metadata = merge_metadata(old_indices, new_indices)
+                self.residual_signals = combine(existing_residuals, residuals, total_existing, total_new, old_indices, new_indices)
+                self.frame_metadata = merge_metadata(total_existing, total_new, old_indices, new_indices)
                 # Reservoir samples no longer form a meaningful temporal sequence.
                 # Treat each retained frame independently rather than fabricating
                 # transitions between randomly reordered frames.
                 self.sequence_starts = np.arange(len(merged_lpc), dtype=np.int64)
 
-                if (
-                    existing_perceptual is not None
-                    and existing_perceptual.size
-                    and perceptual_vectors is not None
-                    and perceptual_vectors.size
-                ):
-                    merged_perceptual = np.concatenate(
-                        [existing_perceptual[old_indices], perceptual_vectors[new_indices]],
-                        axis=0,
-                    )
-                    self.perceptual_features = merged_perceptual
-                if (
-                    existing_flux is not None
-                    and existing_flux.size
-                    and flux_values is not None
-                    and flux_values.size
-                ):
-                    merged_flux = np.concatenate(
-                        [existing_flux[old_indices], flux_values[new_indices]],
-                        axis=0,
-                    )
-                    self.spectral_flux = merged_flux
+                self.perceptual_features = combine(
+                    existing_perceptual, perceptual_vectors, total_existing, total_new, old_indices, new_indices
+                )
+                self.spectral_flux = combine(existing_flux, flux_values, total_existing, total_new, old_indices, new_indices)
     
     def _estimate_state_assignments(self):
         if self._caches.state_assignments is not None:
@@ -3046,6 +3117,36 @@ class SpectralStateGuidedSynthesis:
         self._caches.state_dynamics = dynamics
         return dynamics
 
+    def _state_dynamics_payload(self, dtype):
+        dynamics = self._compute_state_dynamics()
+        if not dynamics.from_artifacts:
+            return {}
+        return {
+            "state_dynamics": dynamics.as_matrix().astype(dtype, copy=False),
+            "state_dynamics_corpus_rms": np.array(
+                -1.0 if dynamics.corpus_rms is None else dynamics.corpus_rms, dtype=dtype
+            ),
+        }
+
+    def _restore_state_dynamics(self, payload):
+        if "state_dynamics" not in payload:
+            if "state_dynamics_corpus_rms" in payload:
+                raise ValueError("State dynamics are incomplete")
+            return
+        if "state_dynamics_corpus_rms" not in payload:
+            raise ValueError("State dynamics are incomplete")
+        matrix = np.asarray(payload["state_dynamics"], dtype=np.float64)
+        corpus = np.asarray(payload["state_dynamics_corpus_rms"], dtype=np.float64)
+        if matrix.shape != (self.n_states, 4) or not np.all(np.isfinite(matrix)) or np.any(matrix < 0):
+            raise ValueError("State dynamics must contain finite, non-negative values with shape (n_states, 4)")
+        if np.any(matrix[:, 3] > 1.0):
+            raise ValueError("State voiced fractions must be between 0 and 1")
+        if corpus.shape not in ((), (1,)) or not np.isfinite(corpus.item()) or (corpus.item() < 0 and corpus.item() != -1):
+            raise ValueError("State dynamics corpus RMS must be non-negative or -1 when unknown")
+        self._persisted_dynamics = _StateDynamics.from_matrix(
+            matrix, None if corpus.item() == -1 else float(corpus.item())
+        )
+
     def _training_corpus_rms(self):
         """RMS of the training corpus, or ``None`` when it cannot be determined."""
         dynamics = self._compute_state_dynamics()
@@ -3199,7 +3300,7 @@ class SpectralStateGuidedSynthesis:
             else None
         )
         assignments = self._estimate_state_assignments()
-        rng = rng if rng is not None else np.random.default_rng(seed)
+        rng = rng if rng is not None else (np.random.default_rng(seed) if seed is not None else self._rng)
         prototypes: List[Tuple[np.ndarray, np.ndarray]] = []
         cacheable = residuals is not None and assignments is not None and len(residuals) == len(assignments)
         global_residual = residuals.mean(axis=0) if residuals is not None else None
@@ -3558,7 +3659,7 @@ class SpectralStateGuidedSynthesis:
         else:
             output_rate = self._coerce_sample_rate(sample_rate)
         analysis_rate = self.sample_rate or output_rate
-        rng = rng if rng is not None else np.random.default_rng(seed)
+        rng = rng if rng is not None else (np.random.default_rng(seed) if seed is not None else self._rng)
         if state_sequence is None:
             sequence = self.sample_state_sequence(int(n_frames), rng=rng)
         else:
@@ -3635,7 +3736,7 @@ class SpectralStateGuidedSynthesis:
             raise ValueError("target_frames must be a positive integer")
         if isinstance(temperature, (bool, np.bool_)) or not isinstance(temperature, (int, float, np.number)) or not np.isfinite(temperature) or temperature <= 0:
             raise ValueError("temperature must be finite and greater than zero")
-        rng = rng if rng is not None else np.random.default_rng(seed)
+        rng = rng if rng is not None else (np.random.default_rng(seed) if seed is not None else self._rng)
         transitions, initial, _, _ = self._validated_model_parameters()
 
         def tempered(probabilities):
@@ -3740,11 +3841,11 @@ class SpectralStateGuidedSynthesis:
 
         analysis_rate = self.sample_rate or output_rate
         target_output_samples = int(round(float(target_duration_seconds) * output_rate))
-        target_analysis_samples = int(round(float(target_duration_seconds) * analysis_rate))
-        if target_output_samples <= 0 or target_analysis_samples <= 0:
+        if target_output_samples <= 0:
             raise ValueError("requested duration is shorter than one output sample")
+        target_analysis_samples = max(1, int(round(float(target_duration_seconds) * analysis_rate)))
         target_frames = max(1, int(math.ceil(target_analysis_samples / self.hop_size)))
-        rng = rng if rng is not None else np.random.default_rng(seed)
+        rng = rng if rng is not None else (np.random.default_rng(seed) if seed is not None else self._rng)
 
         if state_sequence is not None:
             sequence = self._validate_state_sequence(state_sequence, target_frames)
@@ -3933,6 +4034,15 @@ class SpectralStateGuidedSynthesis:
         if count is None:
             if self.sequence_starts is not None:
                 raise ValueError("sequence_starts cannot be loaded without training artifacts")
+            for name, array in (
+                ("residual_signals", self.residual_signals),
+                ("perceptual_features", self.perceptual_features),
+                ("spectral_flux", self.spectral_flux),
+            ):
+                if array is not None:
+                    raise ValueError(f"{name} cannot be loaded without frame or LPC artifacts")
+            if self.frame_metadata:
+                raise ValueError("frame metadata cannot be loaded without frame or LPC artifacts")
             return
         for name, array in (
             ("residual_signals", self.residual_signals),
@@ -3970,12 +4080,16 @@ class SpectralStateGuidedSynthesis:
     ):
         """Atomically export parameters and optional aligned training artifacts."""
         transition, initial, means, covariances = self._validated_model_parameters()
+        if include_training_artifacts:
+            self._validate_training_artifacts()
+        if include_adaptive_statistics:
+            self._validate_adaptive_statistics()
         self._compute_and_cache_cholesky_factors()
         target_dtype = np.dtype(precision)
         if target_dtype.kind != "f":
             raise ValueError("precision must be a floating-point dtype")
         filepath = Path(filepath)
-        if filepath.suffix != ".npz":
+        if filepath.suffix.casefold() != ".npz":
             filepath = filepath.with_suffix(".npz")
 
         metadata = {
@@ -3995,6 +4109,7 @@ class SpectralStateGuidedSynthesis:
             "sample_rate": int(self.sample_rate) if self.sample_rate is not None else None,
             "adaptive_memory_limit": int(self.adaptive_memory_limit),
             "augmentation_applied": bool(self.augmentation_applied),
+            **self._runtime_configuration(),
         }
         payload = {
             "transition_matrix": transition.astype(target_dtype, copy=False),
@@ -4006,6 +4121,7 @@ class SpectralStateGuidedSynthesis:
             payload["state_covariances_packed"] = covariances[:, tri_rows, tri_cols].astype(target_dtype, copy=False)
         else:
             payload["state_covariances"] = covariances.astype(target_dtype, copy=False)
+        payload.update(self._state_dynamics_payload(target_dtype))
 
         if include_training_artifacts:
             for key, value in (
@@ -4038,7 +4154,14 @@ class SpectralStateGuidedSynthesis:
             })
         payload["metadata"] = np.array(json.dumps(metadata), dtype=np.str_)
         saver = np.savez_compressed if use_compression else np.savez
-        self._atomic_write(filepath, lambda temporary: saver(temporary, **payload))
+
+        def write_archive(temporary):
+            # Passing a handle keeps uppercase suffixes intact; NumPy otherwise
+            # appends .npz when the filename does not end in lowercase .npz.
+            with temporary.open("wb") as handle:
+                saver(handle, **payload)
+
+        self._atomic_write(filepath, write_archive)
         logger.info("Model exported to %s", filepath)
 
     @classmethod
@@ -4051,6 +4174,8 @@ class SpectralStateGuidedSynthesis:
             archive = np.load(filepath, allow_pickle=False)
         except Exception as exc:
             raise ValueError(f"Could not open model archive: {exc}") from exc
+        if not isinstance(archive, np.lib.npyio.NpzFile):
+            raise ValueError("Model archive must be an NPZ file")
         with archive as data:
             if "metadata" not in data:
                 raise ValueError("Model archive is missing metadata")
@@ -4058,7 +4183,12 @@ class SpectralStateGuidedSynthesis:
                 metadata = json.loads(data["metadata"].item())
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 raise ValueError("Model archive metadata is invalid JSON") from exc
-            version = int(metadata.get("version", 1))
+            if not isinstance(metadata, dict):
+                raise ValueError("Model archive metadata must be an object")
+            try:
+                version = int(metadata.get("version", 1))
+            except (ValueError, TypeError) as exc:
+                raise ValueError("Model archive version is invalid") from exc
             if version not in (1, 2):
                 raise ValueError(f"Unsupported model archive version: {version}")
             try:
@@ -4072,11 +4202,20 @@ class SpectralStateGuidedSynthesis:
                     random_state=int(metadata.get("random_state", 0)),
                     covariance_floor=float(metadata.get("covariance_floor", 1e-4)),
                     transition_pseudocount=float(metadata.get("transition_pseudocount", 1e-6)),
+                    auto_n_states=cls._metadata_bool(metadata.get("auto_n_states"), "auto_n_states"),
+                    decode_objective=metadata.get("decode_objective", "weighted"),
+                    gain_policy=metadata.get("gain_policy", "match_training"),
+                    boundary_mode=metadata.get("boundary_mode", "interpolate"),
+                    chunk_frames=int(metadata.get("chunk_frames", 512)),
+                    em_chunk_frames=int(metadata.get("em_chunk_frames", 1024)),
+                    retain_training_frames=cls._metadata_bool(
+                        metadata.get("retain_training_frames"), "retain_training_frames", True
+                    ),
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(f"Model archive configuration is invalid: {exc}") from exc
 
-            if metadata.get("pack_covariances", False):
+            if cls._metadata_bool(metadata.get("pack_covariances"), "pack_covariances"):
                 if "state_covariances_packed" not in data:
                     raise ValueError("Model archive is missing packed covariances")
                 packed = np.asarray(data["state_covariances_packed"], dtype=np.float64)
@@ -4108,6 +4247,8 @@ class SpectralStateGuidedSynthesis:
             elif model.lpc_coefficients is not None or model.training_frames is not None:
                 model.sequence_starts = np.array([0], dtype=np.int64)
             meta_keys = metadata.get("frame_metadata_keys", [])
+            if not isinstance(meta_keys, list) or any(not isinstance(key, str) for key in meta_keys):
+                raise ValueError("frame_metadata_keys metadata must be a list of strings")
             if meta_keys:
                 frame_meta = {}
                 for key in meta_keys:
@@ -4116,26 +4257,30 @@ class SpectralStateGuidedSynthesis:
                         raise ValueError(f"Model archive is missing frame metadata '{key}'")
                     frame_meta[key] = data[tensor_key].copy()
                 model.frame_metadata = frame_meta
-            model.sample_rate = metadata.get("sample_rate")
-            model.augmentation_applied = bool(metadata.get("augmentation_applied", False))
+            sample_rate = metadata.get("sample_rate")
+            model.sample_rate = None if sample_rate is None else cls._coerce_sample_rate(sample_rate)
+            model.augmentation_applied = cls._metadata_bool(metadata.get("augmentation_applied"), "augmentation_applied")
+            model._restore_state_dynamics(data)
 
-            if metadata.get("includes_adaptive_statistics") and "adaptive_state_frame_counts" in data:
-                required_stats = (
-                    "adaptive_transition_counts", "adaptive_mean_accumulator",
-                    "adaptive_second_moment", "adaptive_initial_counts", "adaptive_total_frames",
-                )
-                missing_stats = [key for key in required_stats if key not in data]
+            if cls._metadata_bool(metadata.get("includes_adaptive_statistics"), "includes_adaptive_statistics") and any(
+                key in data for key in _ADAPTIVE_TENSORS
+            ):
+                missing_stats = [key for key in _ADAPTIVE_TENSORS if key not in data]
                 if missing_stats:
                     raise ValueError("Adaptive statistics incomplete: " + ", ".join(missing_stats))
+                total_frames = np.asarray(data["adaptive_total_frames"], dtype=np.float64)
+                if total_frames.shape not in ((), (1,)):
+                    raise ValueError("Adaptive total_frames must be a scalar")
                 model._adaptive_stats = _AdaptiveStatistics(
                     state_frame_counts=np.asarray(data["adaptive_state_frame_counts"], dtype=np.float64),
                     transition_counts=np.asarray(data["adaptive_transition_counts"], dtype=np.float64),
                     mean_accumulator=np.asarray(data["adaptive_mean_accumulator"], dtype=np.float64),
                     second_moment_accumulator=np.asarray(data["adaptive_second_moment"], dtype=np.float64),
                     initial_counts=np.asarray(data["adaptive_initial_counts"], dtype=np.float64),
-                    total_frames=float(data["adaptive_total_frames"].item()),
+                    total_frames=float(total_frames.item()),
                     last_adaptation=str(data["adaptive_last_adaptation"].item() or "") if "adaptive_last_adaptation" in data else None,
                 )
+                model._validate_adaptive_statistics()
             model._validate_training_artifacts()
 
         model._reset_caches()
@@ -4159,12 +4304,16 @@ class SpectralStateGuidedSynthesis:
                 "safetensors is required for checkpoint saving. Install with: pip install safetensors"
             ) from exc
         transition, initial, means, covariances = self._validated_model_parameters()
+        if include_training_artifacts:
+            self._validate_training_artifacts()
+        if include_adaptive_statistics:
+            self._validate_adaptive_statistics()
         self._compute_and_cache_cholesky_factors()
         target_dtype = np.dtype(precision)
         if target_dtype.kind != "f":
             raise ValueError("precision must be a floating-point dtype")
         filepath = Path(filepath)
-        if filepath.suffix != ".safetensors":
+        if filepath.suffix.casefold() != ".safetensors":
             filepath = filepath.with_suffix(".safetensors")
 
         tensors = {
@@ -4173,6 +4322,7 @@ class SpectralStateGuidedSynthesis:
             "state_means": means.astype(target_dtype, copy=False),
             "state_covariances": np.asarray(self.state_covariances).astype(target_dtype, copy=False),
         }
+        tensors.update(self._state_dynamics_payload(target_dtype))
         if include_training_artifacts:
             for key, value in (
                 ("training_frames", self.training_frames),
@@ -4213,6 +4363,7 @@ class SpectralStateGuidedSynthesis:
             ),
             "adaptive_memory_limit": str(self.adaptive_memory_limit),
             "augmentation_applied": str(bool(self.augmentation_applied)),
+            **{key: str(value) for key, value in self._runtime_configuration().items()},
         }
         if include_adaptive_statistics and self._adaptive_stats is not None:
             stats = self._adaptive_stats
@@ -4300,9 +4451,17 @@ class SpectralStateGuidedSynthesis:
                 if len(raw_header) != header_size:
                     raise ValueError("Invalid safetensors file: incomplete header data")
                 header = json.loads(raw_header.decode("utf-8"))
+                if not isinstance(header, dict):
+                    raise ValueError("Invalid safetensors file: header must be an object")
                 metadata = header.get("__metadata__", {})
                 if not isinstance(metadata, dict):
                     raise ValueError("Invalid safetensors file: metadata must be an object")
+                try:
+                    version = int(metadata.get("version", 1))
+                except (ValueError, TypeError) as exc:
+                    raise ValueError("Checkpoint version is invalid") from exc
+                if version not in (1, 2):
+                    raise ValueError(f"Unsupported checkpoint version: {version}")
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError(f"Invalid safetensors header: {exc}") from exc
 
@@ -4322,6 +4481,15 @@ class SpectralStateGuidedSynthesis:
                 random_state=int(metadata.get("random_state", 0)),
                 covariance_floor=float(metadata.get("covariance_floor", 1e-4)),
                 transition_pseudocount=float(metadata.get("transition_pseudocount", 1e-6)),
+                auto_n_states=cls._metadata_bool(metadata.get("auto_n_states"), "auto_n_states"),
+                decode_objective=metadata.get("decode_objective", "weighted"),
+                gain_policy=metadata.get("gain_policy", "match_training"),
+                boundary_mode=metadata.get("boundary_mode", "interpolate"),
+                chunk_frames=int(metadata.get("chunk_frames", 512)),
+                em_chunk_frames=int(metadata.get("em_chunk_frames", 1024)),
+                retain_training_frames=cls._metadata_bool(
+                    metadata.get("retain_training_frames"), "retain_training_frames", True
+                ),
             )
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Checkpoint configuration is invalid: {exc}") from exc
@@ -4342,8 +4510,8 @@ class SpectralStateGuidedSynthesis:
             meta_keys = json.loads(metadata.get("frame_metadata_keys", "[]"))
         except (TypeError, json.JSONDecodeError) as exc:
             raise ValueError("frame_metadata_keys metadata is invalid JSON") from exc
-        if not isinstance(meta_keys, list):
-            raise ValueError("frame_metadata_keys metadata must be a JSON list")
+        if not isinstance(meta_keys, list) or any(not isinstance(key, str) for key in meta_keys):
+            raise ValueError("frame_metadata_keys metadata must be a JSON list of strings")
         frame_meta = {}
         for key in meta_keys:
             tensor_key = f"frame_metadata__{key}"
@@ -4353,44 +4521,32 @@ class SpectralStateGuidedSynthesis:
         model.frame_metadata = frame_meta
 
         sample_rate = metadata.get("sample_rate", "None")
-        model.sample_rate = None if sample_rate in (None, "None", "") else int(sample_rate)
-        model.augmentation_applied = metadata.get("augmentation_applied", "False") == "True"
+        if sample_rate not in (None, "None", ""):
+            try:
+                model.sample_rate = cls._coerce_sample_rate(int(sample_rate))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Checkpoint sample_rate is invalid: {exc}") from exc
+        model.augmentation_applied = cls._metadata_bool(metadata.get("augmentation_applied"), "augmentation_applied")
+        model._restore_state_dynamics(tensors)
 
-        includes_adaptive = metadata.get("includes_adaptive_statistics", "False") == "True"
-        if includes_adaptive and "adaptive_state_frame_counts" in tensors:
-            adaptive_keys = (
-                "adaptive_transition_counts", "adaptive_mean_accumulator",
-                "adaptive_second_moment", "adaptive_initial_counts", "adaptive_total_frames",
-            )
-            missing_stats = [key for key in adaptive_keys if key not in tensors]
+        includes_adaptive = cls._metadata_bool(metadata.get("includes_adaptive_statistics"), "includes_adaptive_statistics")
+        if includes_adaptive and any(key in tensors for key in _ADAPTIVE_TENSORS):
+            missing_stats = [key for key in _ADAPTIVE_TENSORS if key not in tensors]
             if missing_stats:
                 raise ValueError("Adaptive statistics incomplete: " + ", ".join(missing_stats))
+            total_frames = np.asarray(tensors["adaptive_total_frames"], dtype=np.float64)
+            if total_frames.shape not in ((), (1,)):
+                raise ValueError("Adaptive total_frames must be a scalar")
             model._adaptive_stats = _AdaptiveStatistics(
                 state_frame_counts=np.asarray(tensors["adaptive_state_frame_counts"], dtype=np.float64),
                 transition_counts=np.asarray(tensors["adaptive_transition_counts"], dtype=np.float64),
                 mean_accumulator=np.asarray(tensors["adaptive_mean_accumulator"], dtype=np.float64),
                 second_moment_accumulator=np.asarray(tensors["adaptive_second_moment"], dtype=np.float64),
                 initial_counts=np.asarray(tensors["adaptive_initial_counts"], dtype=np.float64),
-                total_frames=float(np.asarray(tensors["adaptive_total_frames"]).item()),
+                total_frames=float(total_frames.item()),
                 last_adaptation=metadata.get("adaptive_last_adaptation") or None,
             )
-            stats = model._adaptive_stats
-            expected = (
-                (model.n_states,),
-                (model.n_states, model.n_states),
-                (model.n_states, model.lpc_order),
-                (model.n_states, model.lpc_order, model.lpc_order),
-                (model.n_states,),
-            )
-            for name, array, shape in zip(
-                ("state_frame_counts", "transition_counts", "mean_accumulator", "second_moment_accumulator", "initial_counts"),
-                (stats.state_frame_counts, stats.transition_counts, stats.mean_accumulator, stats.second_moment_accumulator, stats.initial_counts),
-                expected,
-            ):
-                if array.shape != shape or not np.all(np.isfinite(array)):
-                    raise ValueError(f"Adaptive statistic {name} has invalid shape or values")
-            if not np.isfinite(stats.total_frames) or stats.total_frames < 0:
-                raise ValueError("Adaptive total_frames must be finite and non-negative")
+            model._validate_adaptive_statistics()
 
         model._validate_training_artifacts()
         model._reset_caches()
@@ -4409,7 +4565,10 @@ class SpectralStateGuidedSynthesis:
         to the size of the retained artifacts.
         """
         sample_rate = self._coerce_sample_rate(sample_rate)
-        audio_files = list(audio_files)
+        if isinstance(audio_files, (str, os.PathLike)):
+            audio_files = [audio_files]
+        else:
+            audio_files = list(audio_files)
         if not audio_files:
             raise ValueError("audio_files must contain at least one input")
 
@@ -4423,7 +4582,7 @@ class SpectralStateGuidedSynthesis:
         total_frames = 0
 
         for idx, audio_input in enumerate(audio_files):
-            if isinstance(audio_input, (str, Path)):
+            if isinstance(audio_input, (str, os.PathLike)):
                 try:
                     import soundfile as sf
                     raw_audio, file_sr = sf.read(audio_input, dtype="float32", always_2d=False)
@@ -4465,6 +4624,9 @@ class SpectralStateGuidedSynthesis:
         self.sample_rate = sample_rate
         self.sequence_starts = np.asarray(sequence_starts, dtype=np.int64)
         self.frame_metadata = self._concat_frame_metadata(all_metadata)
+        self.augmentation_applied = False
+        self._adaptive_stats = None
+        self._persisted_dynamics = None
 
         self._reset_caches()
         self._compute_and_cache_cholesky_factors()
@@ -4502,7 +4664,11 @@ class SpectralStateGuidedSynthesis:
         print("Step 1: Extracting features (LPC analysis)...")
         
         # Check if we have multiple files/signals
-        if isinstance(audio_signal, (list, tuple)):
+        if isinstance(audio_signal, (str, os.PathLike)):
+            self.extract_features_from_files([audio_signal], sample_rate)
+        elif isinstance(audio_signal, (list, tuple)) and (
+            not audio_signal or not isinstance(audio_signal[0], (int, float, np.number))
+        ):
             print(f"Batch mode: Training on {len(audio_signal)} audio files/signals")
             self.extract_features_from_files(audio_signal, sample_rate)
         else:
@@ -4562,6 +4728,7 @@ class SpectralStateGuidedSynthesis:
         """
         if self.transition_matrix is None:
             raise ValueError("Model must be trained before adaptation")
+        self._validated_model_parameters()
         if isinstance(n_adaptation_iterations, (bool, np.bool_)) or not isinstance(n_adaptation_iterations, (int, np.integer)) or n_adaptation_iterations < 0:
             raise ValueError("n_adaptation_iterations must be a non-negative integer")
         if memory_limit is None:
@@ -4582,6 +4749,41 @@ class SpectralStateGuidedSynthesis:
             frame_metadata,
         ) = self._extract_features_for_adaptation(audio_signal, sample_rate)
 
+        observations = lpc_coeffs.astype(np.float64, copy=False)
+        adaptation_starts = np.array([0], dtype=np.int64)
+        # Bootstrap only from the pre-adaptation corpus. Merging first would
+        # count the new recording in both the old and new EMA terms.
+        if adaptation_rate > 0.0 and self._adaptive_stats is None:
+            self._bootstrap_adaptive_statistics()
+        statistics = self._em_statistics(observations, sequence_starts=adaptation_starts)
+
+        if n_adaptation_iterations:
+            # Local EM refines the posteriors for this recording. It must not
+            # overwrite global parameters before the EMA and rate are applied.
+            original = self._params
+            self._params = _ModelParameters(
+                transition_matrix=self.transition_matrix.copy(),
+                initial_probabilities=self.initial_probabilities.copy(),
+                state_means=self.state_means.copy(),
+                state_covariances=self.state_covariances.copy(),
+            )
+            self._reset_caches()
+            try:
+                for _ in range(int(n_adaptation_iterations)):
+                    self._maximization_step_from_statistics(statistics)
+                    statistics = self._em_statistics(observations, sequence_starts=adaptation_starts)
+            finally:
+                self._params = original
+                self._reset_caches()
+
+        if adaptation_rate > 0.0:
+            self._update_adaptive_statistics(
+                statistics,
+                adaptation_rate=adaptation_rate,
+                stability_bias=stability_bias,
+            )
+            self._apply_adaptive_statistics(stability_bias=stability_bias)
+
         rng = rng if rng is not None else (np.random.default_rng(seed) if seed is not None else self._rng)
         self._merge_training_memory(
             frames,
@@ -4594,30 +4796,11 @@ class SpectralStateGuidedSynthesis:
             rng=rng,
             frame_metadata=frame_metadata,
         )
-
         self.sample_rate = analysis_rate
         if self.training_frames is not None and self.training_frames.size:
             self._compute_frame_metadata(self.sample_rate)
-
         self._reset_caches()
-        self._compute_and_cache_cholesky_factors()
-
-        observations = lpc_coeffs.astype(np.float64, copy=False)
-        adaptation_starts = np.array([0], dtype=np.int64)
-        statistics = self._em_statistics(observations, sequence_starts=adaptation_starts)
         log_likelihood = statistics.log_likelihood
-
-        for _ in range(int(n_adaptation_iterations)):
-            self._maximization_step_from_statistics(statistics)
-            statistics = self._em_statistics(observations, sequence_starts=adaptation_starts)
-            log_likelihood = statistics.log_likelihood
-
-        self._update_adaptive_statistics(
-            statistics,
-            adaptation_rate=adaptation_rate,
-            stability_bias=stability_bias,
-        )
-        self._apply_adaptive_statistics(stability_bias=stability_bias)
 
         occupancy = statistics.state_counts / max(float(statistics.total_frames), 1.0)
         occupancy /= occupancy.sum() + 1e-12

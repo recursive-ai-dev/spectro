@@ -32,7 +32,10 @@ This will:
 Path-based audio is decoded and resampled to `--sample-rate`; array inputs passed to
 the Python API are assumed to already use the supplied rate. Mono and
 samples-by-channels arrays are accepted. Integer PCM is normalized before analysis,
-and malformed/non-finite samples fail with a clear `ValueError`.
+and malformed/non-finite samples fail with a clear `ValueError`. `train` accepts a
+single path, a numeric sample list, or a list of paths/arrays. The public feature
+query is `query_frames_by_features`; `search_by_feature_vector` is a compatibility
+alias.
 
 ### 2. Use Checkpoints in Python
 
@@ -123,7 +126,7 @@ Checkpoints are saved in the **safetensors** format, which provides:
 Each checkpoint contains:
 - **Model parameters**: Transition matrix, state means, covariances
 - **Training artifacts**: LPC coefficients, residual signals, frame metadata
-- **Configuration**: Model hyperparameters and settings
+- **Configuration**: Model hyperparameters, runtime settings, and compact per-state excitation/gain statistics (also preserved when training artifacts are omitted)
 
 ### File Sizes
 
@@ -234,7 +237,7 @@ For better generation quality:
 
 ## See Also
 
-- [SSGS Main README](README.md) - General SSGS documentation
+- [SSGS Main README](../README.md) - General SSGS documentation
 - [Enhanced Capabilities](ENHANCED_CAPABILITIES.md) - Advanced features
-- [train_on_folder.py](train_on_folder.py) - Training script source
-- [example_checkpoints.py](example_checkpoints.py) - Example code
+- [train_on_folder.py](../examples/train_on_folder.py) - Training script source
+- [example_checkpoints.py](../examples/example_checkpoints.py) - Example code

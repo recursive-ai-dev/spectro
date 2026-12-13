@@ -160,7 +160,8 @@ def build(args):
         docs = stage / "usr/share/doc/spectro"
         for source, target in (
             ("LICENSE", "LICENSE"), ("README.md", "README.md"),
-            ("docs/INSTALL.md", "INSTALL.md"), ("packaging/copyright", "copyright"),
+            ("CHANGELOG.md", "CHANGELOG.md"), ("docs/INSTALL.md", "INSTALL.md"),
+            ("packaging/copyright", "copyright"),
         ):
             put(ROOT / source, docs / target)
         date = datetime.fromtimestamp(epoch, timezone.utc).strftime("%a, %d %b %Y %H:%M:%S +0000")

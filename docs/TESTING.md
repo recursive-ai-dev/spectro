@@ -1,3 +1,51 @@
+# TESTING — 2.0.1 Production Review
+
+Run from the repository root after `python -m pip install -e '.[dev]'`:
+
+```bash
+make
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q
+python -m pytest -q tests/test_polishing.py
+python -m compileall -q src scripts examples
+```
+
+`tests/test_polishing.py` directly tests streaming framing against a full
+reference, custom FFT bands, failed extraction state, augmentation boundaries,
+EMA bootstrap and zero-rate behavior, memory alignment, checkpoint runtime and
+state-dynamics round trips, malformed artifacts, public sample-list/path input,
+uppercase model suffixes, native fallback/index limits, and version consistency.
+Existing native-equivalence tests exercise the compiled and reference backends.
+The historical decoder comparison explicitly uses `smoothness_first` and a
+fixed seed; the default `weighted` objective may trade spectral smoothness for
+transition likelihood and does not promise a globally minimum spectral cost.
+
+For packages and the dependency audit:
+
+```bash
+python -m pip install build pip-audit uv
+python -m build --outdir dist/python
+uv lock --check
+python -m pip_audit -r requirements.txt --progress-spinner off
+uv export --locked --no-dev --no-hashes --no-emit-project --no-annotate --no-header -o /tmp/spectro-lock.txt
+python -m pip_audit -r /tmp/spectro-lock.txt --no-deps --disable-pip --progress-spinner off
+```
+
+The locked dependency audit evaluates environment markers for the interpreter
+running `pip-audit`. Python 3.11+ selects Pillow 13.0.0; Python 3.9/3.10 select
+11.3.0/12.3.0, which retain published advisories with no fix on those Python
+versions. The 2026-12-13 audit reported 76 advisory records for Pillow 11.3.0
+and 42 for Pillow 12.3.0; the Python 3.11/3.12 locked branches were clean. The
+legacy branches are not claimed to be advisory-free. The test environment needs
+Tk and a virtual display (for example `xvfb-run -a`) to exercise all desktop
+checks. The package can still be structurally checked without Tk:
+
+```bash
+python scripts/build_deb.py
+python scripts/check_deb.py dist/spectro_*.deb --skip-runtime
+```
+
+---
+
 # TESTING — Adaptive Persistence Coverage
 
 ## Purpose
@@ -49,7 +97,7 @@ Validate that the smoothness-aware decoder produces paths that are at least as s
 
 ## How to Run
 ```bash
-pytest -q test_ssgs.py::test_astar_vs_viterbi_decoding
+python -m pytest -q tests/test_ssgs.py::test_astar_vs_viterbi_decoding
 ```
 
 ## Expected Outcomes
@@ -72,7 +120,7 @@ Validate the LPC/HMM estimation pipeline by recovering known AR(4) coefficients 
 
 ## How to Run
 ```bash
-pytest -q test_ar_process.py
+python -m pytest -q tests/test_ar_process.py
 ```
 
 ## Expected Outcomes
@@ -99,7 +147,7 @@ Coverage includes:
 
 ## How to Run
 ```bash
-python -m pytest -q test_robustness.py
+python -m pytest -q tests/test_robustness.py
 python -m pytest -q
 ```
 

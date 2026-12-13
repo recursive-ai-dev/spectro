@@ -1,4 +1,4 @@
-include LICENSE CITATION.cff README.md Makefile requirements.txt uv.lock
+include LICENSE CITATION.cff README.md CHANGELOG.md Makefile requirements.txt uv.lock
 recursive-include scripts *.py
 recursive-include packaging *
 recursive-include docs *.md
