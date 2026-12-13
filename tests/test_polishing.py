@@ -133,7 +133,10 @@ def test_adaptation_bootstraps_from_old_data_only():
 
 def test_zero_adaptation_rate_never_changes_parameters_even_with_local_em():
     value = trained()
-    original = tuple(required(array, "HMM parameter").copy() for array in (value.transition_matrix, value.initial_probabilities, value.state_means, value.state_covariances))
+    original = tuple(
+        required(array, "HMM parameter").copy()
+        for array in (value.transition_matrix, value.initial_probabilities, value.state_means, value.state_covariances)
+    )
     value.adapt_to_audio(audio(frequency=430), RATE, adaptation_rate=0, stability_bias=1, n_adaptation_iterations=3)
     for before, after in zip(original, (value.transition_matrix, value.initial_probabilities, value.state_means, value.state_covariances)):
         np.testing.assert_array_equal(before, after)
@@ -419,6 +422,7 @@ def test_invalid_boolean_settings_fail_explicitly():
 
 def test_release_metadata_agrees():
     root = Path(__file__).resolve().parents[1]
+
     def version(pattern, filename):
         match = re.search(pattern, (root / filename).read_text(), re.M)
         return required(match, filename).group(1)
