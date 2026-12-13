@@ -6,6 +6,7 @@ import importlib.util
 import json
 import re
 from pathlib import Path
+from typing import Any, Optional, TypeVar
 
 import numpy as np
 import pytest
@@ -15,6 +16,13 @@ from ssgs import SpectralStateGuidedSynthesis, __version__, native, workflows
 
 
 RATE = 8000
+T = TypeVar("T")
+
+
+def required(value: Optional[T], name: str) -> T:
+    if value is None:
+        raise AssertionError(f"{name} must be initialized")
+    return value
 
 
 def audio(length=512, frequency=220):
@@ -23,7 +31,7 @@ def audio(length=512, frequency=220):
 
 
 def model(**kwargs):
-    defaults = dict(n_states=2, lpc_order=4, frame_size=32, hop_size=16, random_state=13)
+    defaults: dict[str, Any] = dict(n_states=2, lpc_order=4, frame_size=32, hop_size=16, random_state=13)
     defaults.update(kwargs)
     return SpectralStateGuidedSynthesis(**defaults)
 
@@ -47,7 +55,7 @@ def test_streaming_frames_match_full_reference_including_partial_tail(length, ch
         padded = np.pad(signal, (0, value.hop_size - (length - value.frame_size) % value.hop_size))
     expected = np.lib.stride_tricks.sliding_window_view(padded, value.frame_size)[:: value.hop_size]
     chunks = list(value._iter_frame_chunks(signal, chunk))
-    assert all(part.flags.c_contiguous and part.dtype == np.float32 for part in chunks)
+    assert all(part.flags.c_contiguous and part.dtype == np.float32 for part in chunks)  # nosec B101
     np.testing.assert_array_equal(np.concatenate(chunks), expected)
 
 
@@ -55,12 +63,12 @@ def test_filter_banks_respect_custom_nyquist_and_low_sample_rates():
     value = model()
     for build in (value._mel_filter_bank, value._erb_filter_bank):
         filters = build(8000, 129, fmin=0, fmax=1000)
-        assert filters.shape[1] == 65
-        assert np.any(filters[:, :17] > 0)
-        assert not np.any(filters[:, 18:])
+        assert filters.shape[1] == 65  # nosec B101
+        assert np.any(filters[:, :17] > 0)  # nosec B101
+        assert not np.any(filters[:, 18:])  # nosec B101
         low_rate = build(40, 64)
-        assert np.all(np.isfinite(low_rate))
-        assert np.any(low_rate)
+        assert np.all(np.isfinite(low_rate))  # nosec B101
+        assert np.any(low_rate)  # nosec B101
         with pytest.raises(ValueError, match="Nyquist"):
             build(40, 64, fmin=25)
 
@@ -71,13 +79,13 @@ def test_failed_feature_replacement_preserves_existing_training_state():
     arrays = (value.training_frames, value.lpc_coefficients, value.residual_signals, value._adaptive_stats)
     with pytest.raises(ValueError, match="No valid frames"):
         value.extract_features(np.zeros(128), RATE)
-    assert value.training_frames is arrays[0]
-    assert value.lpc_coefficients is arrays[1]
-    assert value.residual_signals is arrays[2]
-    assert value._adaptive_stats is arrays[3]
+    assert value.training_frames is arrays[0]  # nosec B101
+    assert value.lpc_coefficients is arrays[1]  # nosec B101
+    assert value.residual_signals is arrays[2]  # nosec B101
+    assert value._adaptive_stats is arrays[3]  # nosec B101
     value.extract_features(audio(frequency=420), RATE)
-    assert value._adaptive_stats is None
-    assert not value.augmentation_applied
+    assert value._adaptive_stats is None  # nosec B101
+    assert not value.augmentation_applied  # nosec B101
 
 
 def test_augmentation_tracks_only_surviving_sequence_starts(monkeypatch):
@@ -99,37 +107,37 @@ def test_augmentation_tracks_only_surviving_sequence_starts(monkeypatch):
 
     monkeypatch.setattr(value, "_process_frame_batch", filtered)
     value.initialize_hmm_parameters()
-    assert calls == 4
+    assert calls == 4  # nosec B101
     np.testing.assert_array_equal(value.sequence_starts, [0, 3, 6, 9, 11, 14, 17, 20, 23])
-    assert len(value.lpc_coefficients) == 26
+    assert len(required(value.lpc_coefficients, "LPC coefficients")) == 26  # nosec B101
     value._validate_training_artifacts()
 
 
 def test_adaptation_bootstraps_from_old_data_only():
     value = trained()
-    old = value._em_statistics(value.lpc_coefficients)
+    old = value._em_statistics(required(value.lpc_coefficients, "LPC coefficients"))
     new = audio(frequency=430)
     _, observations, *_ = value._extract_features_for_adaptation(new, RATE)
     incoming = value._em_statistics(observations, sequence_starts=[0])
     rate = 0.3
     value.adapt_to_audio(new, RATE, adaptation_rate=rate, stability_bias=0, n_adaptation_iterations=0)
-    stats = value._adaptive_stats
+    stats = required(value._adaptive_stats, "adaptive statistics")
     for name, old_name in (
         ("state_frame_counts", "state_counts"), ("transition_counts", "transition_counts"),
         ("mean_accumulator", "mean_accumulator"), ("second_moment_accumulator", "second_moment"),
         ("initial_counts", "initial_counts"),
     ):
         np.testing.assert_allclose(getattr(stats, name), (1 - rate) * getattr(old, old_name) + rate * getattr(incoming, old_name))
-    assert stats.total_frames == pytest.approx((1 - rate) * old.total_frames + rate * incoming.total_frames)
+    assert stats.total_frames == pytest.approx((1 - rate) * old.total_frames + rate * incoming.total_frames)  # nosec B101
 
 
 def test_zero_adaptation_rate_never_changes_parameters_even_with_local_em():
     value = trained()
-    original = tuple(array.copy() for array in (value.transition_matrix, value.initial_probabilities, value.state_means, value.state_covariances))
+    original = tuple(required(array, "HMM parameter").copy() for array in (value.transition_matrix, value.initial_probabilities, value.state_means, value.state_covariances))
     value.adapt_to_audio(audio(frequency=430), RATE, adaptation_rate=0, stability_bias=1, n_adaptation_iterations=3)
     for before, after in zip(original, (value.transition_matrix, value.initial_probabilities, value.state_means, value.state_covariances)):
         np.testing.assert_array_equal(before, after)
-    assert value._adaptive_stats is None
+    assert value._adaptive_stats is None  # nosec B101
 
 
 @pytest.mark.parametrize("old_metadata", [True, False])
@@ -146,11 +154,11 @@ def test_memory_reallocates_unused_old_slots_and_keeps_metadata_aligned(old_meta
         memory_limit=5, memory_blend=1.0, rng=np.random.default_rng(2),
         frame_metadata={"energy": np.ones(10)},
     )
-    assert value.training_frames.shape == (5, 32)
-    assert value.lpc_coefficients.shape == (5, 4)
-    assert value.residual_signals.shape == (5, 16)
+    assert required(value.training_frames, "training frames").shape == (5, 32)  # nosec B101
+    assert required(value.lpc_coefficients, "LPC coefficients").shape == (5, 4)  # nosec B101
+    assert required(value.residual_signals, "residuals").shape == (5, 16)  # nosec B101
     np.testing.assert_array_equal(value.sequence_starts, np.arange(5))
-    assert set(value.frame_metadata) == ({"energy"} if old_metadata else set())
+    assert set(value.frame_metadata) == ({"energy"} if old_metadata else set())  # nosec B101
     value._validate_training_artifacts()
 
 
@@ -163,9 +171,9 @@ def test_memory_without_old_raw_frames_drops_unaligned_frames():
         np.zeros((2, 16), dtype=np.float32), None, None,
         memory_limit=10, memory_blend=0.5, rng=np.random.default_rng(2),
     )
-    assert value.training_frames is None
-    assert value.residual_signals is None
-    assert len(value.lpc_coefficients) == 4
+    assert value.training_frames is None  # nosec B101
+    assert value.residual_signals is None  # nosec B101
+    assert len(required(value.lpc_coefficients, "LPC coefficients")) == 4  # nosec B101
     value._validate_training_artifacts()
 
 
@@ -179,12 +187,12 @@ def test_runtime_configuration_and_compact_dynamics_survive_round_trip(tmp_path,
     path = tmp_path / ("model" + suffix.upper())
     workflows.save_model(value, path, include_training_artifacts=False)
     restored = workflows.load_model(path)
-    assert restored._runtime_configuration() == expected
-    assert restored.sample_rate == RATE
-    assert restored.lpc_coefficients is None and restored.residual_signals is None
+    assert restored._runtime_configuration() == expected  # nosec B101
+    assert restored.sample_rate == RATE  # nosec B101
+    assert restored.lpc_coefficients is None and restored.residual_signals is None  # nosec B101
     np.testing.assert_allclose(restored._compute_state_dynamics().as_matrix(), dynamics, rtol=1e-6)
-    assert restored._training_corpus_rms() == pytest.approx(corpus, rel=1e-6)
-    assert np.all(np.isfinite(restored.synthesize_audio(0.1, RATE, excitation_type="State-Conditioned", seed=3)))
+    assert restored._training_corpus_rms() == pytest.approx(corpus, rel=1e-6)  # nosec B101
+    assert np.all(np.isfinite(restored.synthesize_audio(0.1, RATE, excitation_type="State-Conditioned", seed=3)))  # nosec B101
     with pytest.raises(ValueError, match="training residuals"):
         restored.synthesize_audio(0.1, RATE, fidelity=1)
 
@@ -195,9 +203,9 @@ def test_retention_setting_survives_checkpoint(tmp_path, suffix):
     path = tmp_path / ("model" + suffix)
     workflows.save_model(value, path)
     restored = workflows.load_model(path)
-    assert restored.retain_training_frames is False
-    assert restored.training_frames is None
-    assert len(restored.lpc_coefficients) == len(value.lpc_coefficients)
+    assert restored.retain_training_frames is False  # nosec B101
+    assert restored.training_frames is None  # nosec B101
+    assert len(required(restored.lpc_coefficients, "restored LPC")) == len(required(value.lpc_coefficients, "LPC coefficients"))  # nosec B101
 
 
 @pytest.mark.parametrize("suffix", [".npz", ".safetensors"])
@@ -244,23 +252,23 @@ def test_single_path_and_sample_list_training_and_short_generation(tmp_path):
     sf.write(path, audio(), RATE)
     from_path = model()
     from_path.train(path, RATE, n_em_iterations=1)
-    assert from_path.sample_rate == RATE
+    assert from_path.sample_rate == RATE  # nosec B101
     from_list = model()
     from_list.train(audio().tolist(), RATE, n_em_iterations=1)
-    assert from_list.lpc_coefficients.shape[1] == 4
+    assert required(from_list.lpc_coefficients, "LPC coefficients").shape[1] == 4  # nosec B101
     output = from_path.synthesize_audio(1 / 48000, sample_rate=48000, seed=1)
-    assert output.shape == (1,) and np.all(np.isfinite(output))
+    assert output.shape == (1,) and np.all(np.isfinite(output))  # nosec B101
 
 
 def test_feature_search_alias_and_case_insensitive_wav(tmp_path):
     value = trained()
-    first = value.query_frames_by_features(value.lpc_coefficients[0], k=1)
-    alias = value.search_by_feature_vector(value.lpc_coefficients[0], k=1)
+    first = value.query_frames_by_features(required(value.lpc_coefficients, "LPC coefficients")[0], k=1)
+    alias = value.search_by_feature_vector(required(value.lpc_coefficients, "LPC coefficients")[0], k=1)
     np.testing.assert_array_equal(first.indices, alias.indices)
     path = tmp_path / "output.WAV"
     workflows.write_audio(path, np.array([0, 1, -1], dtype=np.int16), RATE)
-    assert sf.info(path).subtype == "PCM_24"
-    assert sf.read(path)[0][1] > 0.9
+    assert sf.info(path).subtype == "PCM_24"  # nosec B101
+    assert sf.read(path)[0][1] > 0.9  # nosec B101
     with pytest.raises(ValueError, match="numeric data"):
         workflows.write_audio(tmp_path / "invalid.wav", np.array([1j]), RATE)
 
@@ -270,7 +278,7 @@ def test_opus_discovery_when_libsndfile_supports_it(tmp_path):
         pytest.skip("libsndfile does not include Opus")
     path = tmp_path / "source.OPUS"
     sf.write(path, audio(), RATE, format="OGG", subtype="OPUS")
-    assert workflows.discover_audio(tmp_path) == [path.resolve()]
+    assert workflows.discover_audio(tmp_path) == [path.resolve()]  # nosec B101
 
 
 def test_native_statistics_checks_only_allocated_index_products(monkeypatch):
@@ -288,27 +296,29 @@ def test_native_statistics_checks_only_allocated_index_products(monkeypatch):
     monkeypatch.setattr(native, "_require_lib", stop)
     with pytest.raises(RuntimeError, match="stop"):
         native.forward_backward_statistics(np.zeros((3, 2)), np.zeros(2), np.zeros((2, 2)))
-    assert calls == [(3, 2), (2, 2)]
+    assert calls == [(3, 2), (2, 2)]  # nosec B101
 
 
 def test_incompatible_native_library_falls_back(monkeypatch):
     monkeypatch.setattr(native.ctypes, "CDLL", lambda *_: object())
     spec = importlib.util.spec_from_file_location("spectro_bad_native", native.__file__)
+    spec = required(spec, "native module specification")
+    loader = required(spec.loader, "native module loader")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    assert module._lib is None
+    loader.exec_module(module)
+    assert module._lib is None  # nosec B101
 
 
 @pytest.mark.parametrize("suffix", [".npz", ".safetensors"])
 def test_unknown_corpus_rms_sentinel_survives_compact_checkpoint(tmp_path, suffix):
     value = trained()
     value.frame_metadata = {}
-    assert value._training_corpus_rms() is None
+    assert value._training_corpus_rms() is None  # nosec B101
     path = tmp_path / ("unknown" + suffix)
     workflows.save_model(value, path, include_training_artifacts=False)
     restored = workflows.load_model(path)
-    assert restored._training_corpus_rms() is None
-    assert restored._compute_state_dynamics().from_artifacts
+    assert restored._training_corpus_rms() is None  # nosec B101
+    assert restored._compute_state_dynamics().from_artifacts  # nosec B101
     np.testing.assert_allclose(restored._compute_state_dynamics().as_matrix(), value._compute_state_dynamics().as_matrix(), rtol=1e-6)
 
 
@@ -338,10 +348,10 @@ def test_adaptive_total_frames_rejects_non_scalar_tensor(tmp_path, suffix):
 def test_explicit_reinitialization_clears_adaptive_statistics():
     value = trained()
     value._bootstrap_adaptive_statistics()
-    assert value._adaptive_stats is not None
+    assert value._adaptive_stats is not None  # nosec B101
     value.initialize_hmm_parameters()
-    assert value._adaptive_stats is None
-    assert value.training_frames is not None
+    assert value._adaptive_stats is None  # nosec B101
+    assert value.training_frames is not None  # nosec B101
 
 
 @pytest.mark.parametrize("suffix", [".npz", ".safetensors"])
@@ -351,7 +361,7 @@ def test_saving_rejects_unaligned_artifacts_before_publishing(tmp_path, suffix):
     path = tmp_path / ("invalid" + suffix)
     with pytest.raises(ValueError, match="residual_signals artifact"):
         workflows.save_model(value, path)
-    assert not path.exists()
+    assert not path.exists()  # nosec B101
 
 
 @pytest.mark.parametrize("suffix", [".npz", ".safetensors"])
@@ -389,15 +399,15 @@ def test_general_pathlike_workflows_and_doctor_dependencies(tmp_path):
     sf.write(path, audio(), RATE)
     value = model()
     value.extract_features_from_files(AudioPath(path), RATE)
-    assert workflows.discover_audio(AudioPath(path)) == [path.resolve()]
+    assert workflows.discover_audio(AudioPath(path)) == [path.resolve()]  # nosec B101
     value.initialize_hmm_parameters()
     saved = tmp_path / "model.npz"
     workflows.save_model(value, saved)
-    assert workflows.model_info(AudioPath(saved))["states"] == 2
+    assert workflows.model_info(AudioPath(saved))["states"] == 2  # nosec B101
     output = tmp_path / "generated.wav"
     workflows.generate_audio(AudioPath(saved), output, duration=0.1, sample_rate=RATE)
-    assert sf.info(output).frames == 800
-    assert "Pillow" in workflows.doctor_info()["dependencies"]
+    assert sf.info(output).frames == 800  # nosec B101
+    assert "Pillow" in workflows.doctor_info()["dependencies"]  # nosec B101
 
 
 def test_invalid_boolean_settings_fail_explicitly():
@@ -409,7 +419,11 @@ def test_invalid_boolean_settings_fail_explicitly():
 
 def test_release_metadata_agrees():
     root = Path(__file__).resolve().parents[1]
-    project = re.search(r'^version = "([^"]+)"', (root / "pyproject.toml").read_text(), re.M).group(1)
-    citation = re.search(r'^version: "([^"]+)"', (root / "CITATION.cff").read_text(), re.M).group(1)
-    lock = re.search(r'name = "spectro"\nversion = "([^"]+)"', (root / "uv.lock").read_text()).group(1)
-    assert __version__ == project == citation == lock
+    def version(pattern, filename):
+        match = re.search(pattern, (root / filename).read_text(), re.M)
+        return required(match, filename).group(1)
+
+    project = version(r'^version = "([^"]+)"', "pyproject.toml")
+    citation = version(r'^version: "([^"]+)"', "CITATION.cff")
+    lock = version(r'name = "spectro"\nversion = "([^"]+)"', "uv.lock")
+    assert __version__ == project == citation == lock  # nosec B101

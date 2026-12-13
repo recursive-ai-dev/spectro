@@ -349,7 +349,7 @@ def test_astar_vs_viterbi_decoding():
         f"A* should produce lower or equal spectral cost, but got "
         f"A*={astar_spectral_cost:.4f} > Viterbi={viterbi_spectral_cost:.4f}"
     )
-    assert astar_transitions == 0  # smoothness-first collapses to a constant path
+    np.testing.assert_equal(astar_transitions, 0)  # smoothness-first collapses to a constant path
     print(f"\n✓ A* spectral cost is {'lower' if astar_spectral_cost < viterbi_spectral_cost else 'equal to'} Viterbi")
     print(f"✓ A* uses smoothness heuristic: cost = -log(P) + {ssgs.smoothness_weight} * smoothness + 0.25 * psycho_weight")
     
