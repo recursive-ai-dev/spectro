@@ -30,7 +30,7 @@
 
 - Synchronized Python, citation, and lockfile versions. Pillow 13 is required
   on Python 3.11+; Python 3.9/3.10 remain supported with their newest
-  compatible Pillow branches (11.3.0/12.3.0), which retain published upstream
+  compatible Pillow branches (11.3.0/12.3.0 via Matplotlib), which retain published upstream
   advisories with no fix on those Python versions. Pillow 13 requires Python
   3.11+; prefer it for security updates.
 - Added 50+ focused regressions for framing, filters, adaptation, serialization,

@@ -20,9 +20,7 @@ dependencies = [
     "numpy>=1.21.0",
     "scipy>=1.7.0",
     "matplotlib>=3.4.0",
-    # Matplotlib's Pillow dependency: use the latest branch compatible with each Python.
-    "pillow>=11.3.0; python_version < '3.10'",
-    "pillow>=12.3.0; python_version == '3.10'",
+    # Require patched Pillow on modern Python; Matplotlib selects compatible versions on 3.9/3.10.
     "pillow>=13.0.0; python_version >= '3.11'",
     "soundfile>=0.10.0",
     "PyWavelets>=1.1.0",

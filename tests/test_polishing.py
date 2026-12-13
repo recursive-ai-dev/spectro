@@ -1,5 +1,7 @@
+# pyright: reportMissingImports=false
 """Direct regression tests for the production polishing pass."""
 
+# Dependencies and src/ are installed/configured by pytest; static scans may omit them.
 import importlib.util
 import json
 import re

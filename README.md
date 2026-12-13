@@ -428,8 +428,6 @@ python tests/test_regression_guard.py   # native load + core/pipeline equivalenc
 numpy>=1.21.0
 scipy>=1.7.0
 matplotlib>=3.4.0
-pillow>=11.3.0; python_version < "3.10"
-pillow>=12.3.0; python_version == "3.10"
 pillow>=13.0.0; python_version >= "3.11"
 soundfile>=0.10.0
 PyWavelets>=1.1.0
@@ -437,8 +435,9 @@ safetensors>=0.4.0
 ```
 
 Python 3.9 and 3.10 remain supported for compatibility; their latest compatible
-Pillow releases (11.3.0 and 12.3.0) have published advisories with no fix on
-those Python versions. Pillow 13 requires Python 3.11+; prefer it for security updates;
+Pillow releases (11.3.0 and 12.3.0), resolved through Matplotlib and the lockfile,
+have published advisories with no fix on those Python versions. Pillow 13
+requires Python 3.11+; prefer it for security updates;
 `pip-audit` and the lockfile should be checked for your interpreter. The
 application does not decode untrusted image files itself; Pillow is required by
 the Matplotlib desktop plots.
